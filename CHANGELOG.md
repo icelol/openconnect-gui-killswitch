@@ -1,5 +1,10 @@
 History of user-visible changes.
 
+## [v1.3.1](docs/releases/v1.3.1.md)
+
+- First run: typing a gateway into Server enables Connect without a saved profile; one Enter no longer opens two setup dialogs.
+- macOS: bundled libraries no longer contain build-host paths; OpenSSL and p11-kit look for optional modules only in the root-owned runtime directory.
+
 ## [v1.3.0](docs/releases/v1.3.0.md)
 
 - macOS: one build for macOS 14.4 and newer; every bundled library is built from pinned sources instead of package-manager bottles.

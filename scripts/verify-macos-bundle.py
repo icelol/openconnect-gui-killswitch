@@ -48,6 +48,12 @@ for path in app.rglob("*"):
             continue
         if not candidate.is_file():
             failures.append(f"{path.relative_to(app)}: missing dependency {dependency}")
+    # A path under a home directory names the build host's account and a place
+    # that account can write; libraries must not look anything up there.
+    for line in subprocess.check_output(["/usr/bin/strings", "-a", str(path)], text=True, errors="replace").splitlines():
+        if "/Users/" in line or "/home/" in line:
+            failures.append(f"{path.relative_to(app)}: build-host path {line.strip()[:120]}")
+            break
     build = subprocess.check_output(["/usr/bin/xcrun", "vtool", "-show-build", str(path)], text=True)
     for version in re.findall(r"\bminos\s+([0-9.]+)", build):
         required = tuple(map(int, version.split(".")))

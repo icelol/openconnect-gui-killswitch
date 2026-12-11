@@ -66,6 +66,12 @@ DEPS_SDK = sdk_path('OCGUI_DEPS_SDK', oldest=True)
 QT_SDK = sdk_path('OCGUI_QT_SDK')
 
 
+# Source and prefix locations of the build host must not end up in shipped
+# binaries (assert messages, recorded compiler flags): they name a local
+# account and a directory that account can write.
+PATH_MAP = ' -ffile-prefix-map=' + str(WORK) + '=/ocgui-src -ffile-prefix-map=' + str(PREFIX) + '=/ocgui-deps'
+
+
 def environment(sdk=DEPS_SDK):
     env = dict(os.environ)
     for name in ('PKG_CONFIG_PATH', 'CPATH', 'LIBRARY_PATH', 'CMAKE_PREFIX_PATH', 'CFLAGS', 'CXXFLAGS',
@@ -73,7 +79,7 @@ def environment(sdk=DEPS_SDK):
         env.pop(name, None)
     env.update(
         MACOSX_DEPLOYMENT_TARGET=TARGET, SDKROOT=sdk, CC='/usr/bin/clang', CXX='/usr/bin/clang++',
-        CFLAGS='-O2 -arch ' + ARCH, CXXFLAGS='-O2 -arch ' + ARCH,
+        CFLAGS='-O2 -arch ' + ARCH + PATH_MAP, CXXFLAGS='-O2 -arch ' + ARCH + PATH_MAP,
         CPPFLAGS='-I' + str(PREFIX / 'include'), LDFLAGS='-arch ' + ARCH + ' -L' + str(PREFIX / 'lib'),
         PKG_CONFIG_LIBDIR=str(PREFIX / 'lib/pkgconfig'),
         # System libraries ship without pkg-config files.
@@ -170,6 +176,7 @@ def build_p11_kit(folder):
     configure(folder, '--sysconfdir=' + RUNTIME_ETC,
               '--with-module-config=' + RUNTIME_ETC + '/pkcs11/modules',
               '--with-trust-paths=' + RUNTIME_ETC + '/ca-certificates/cert.pem',
+              '--with-module-path=' + RUNTIME_ETC + '/pkcs11/lib',
               '--without-systemd', '--without-bash-completion', '--disable-nls', '--disable-doc', staged=True)
 
 
@@ -234,10 +241,20 @@ def build_stoken(folder):
 
 def build_openssl(folder):
     env = environment()
+    # OpenSSL has no dependencies in the prefix; without these the recorded
+    # compiler command line would carry the prefix path.
+    env.pop('CPPFLAGS'); env.pop('LDFLAGS')
+    # OpenSSL stores its compiler command line in the library and compiles with
+    # relative source paths, so the path map would only add the paths it hides.
+    env['CFLAGS'] = env['CFLAGS'].replace(PATH_MAP, ''); env['CXXFLAGS'] = env['CXXFLAGS'].replace(PATH_MAP, '')
+    # Providers are looked up in a compiled-in directory. Point it at the
+    # root-owned runtime directory, never at the build prefix.
+    modules = 'MODULESDIR=' + RUNTIME_ETC + '/openssl@4/ossl-modules'
     run('./Configure', 'darwin64-' + ARCH + '-cc', 'shared', 'no-tests', 'no-docs', '--prefix=' + str(PREFIX),
         '--libdir=lib', '--openssldir=' + RUNTIME_ETC + '/openssl@4', cwd=folder, env=env)
-    run('make', '-j' + JOBS, cwd=folder, env=env)
-    run('make', 'install_sw', cwd=folder, env=env)  # never writes the configuration directory
+    run('make', '-j' + JOBS, modules, cwd=folder, env=env)
+    # Libraries and headers only: nothing is written to the runtime directory.
+    run('make', 'install_dev', modules, cwd=folder, env=env)
 
 
 def build_fmt(folder):
@@ -275,12 +292,12 @@ def build_qt_module(folder):
 
 # (builder, recipe revision): bump the revision when a recipe changes.
 RECIPES = {
-    'gmp': (build_gmp, 1), 'nettle': (build_nettle, 1), 'libtasn1': (build_libtasn1, 1),
-    'libunistring': (build_libunistring, 1), 'libidn2': (build_libidn2, 1), 'p11-kit': (build_p11_kit, 1),
-    'gnutls': (build_gnutls, 1), 'lz4': (build_lz4, 1), 'libtommath': (build_libtommath, 1),
-    'libtomcrypt': (build_libtomcrypt, 1), 'stoken': (build_stoken, 1), 'openssl': (build_openssl, 1),
-    'fmt': (build_fmt, 1), 'spdlog': (build_spdlog, 1), 'qtbase': (build_qtbase, 1),
-    'qtsvg': (build_qt_module, 1), 'qtscxml': (build_qt_module, 1),
+    'gmp': (build_gmp, 2), 'nettle': (build_nettle, 2), 'libtasn1': (build_libtasn1, 2),
+    'libunistring': (build_libunistring, 2), 'libidn2': (build_libidn2, 2), 'p11-kit': (build_p11_kit, 2),
+    'gnutls': (build_gnutls, 2), 'lz4': (build_lz4, 2), 'libtommath': (build_libtommath, 2),
+    'libtomcrypt': (build_libtomcrypt, 2), 'stoken': (build_stoken, 2), 'openssl': (build_openssl, 3),
+    'fmt': (build_fmt, 2), 'spdlog': (build_spdlog, 2), 'qtbase': (build_qtbase, 2),
+    'qtsvg': (build_qt_module, 2), 'qtscxml': (build_qt_module, 2),
 }
 
 
