@@ -16,6 +16,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <algorithm>
 #include <array>
 #include <cstring>
 // clang-format off
@@ -654,6 +655,29 @@ bool NetworkGuard::prepareConnection(const QUrl& gateway, QString& error)
     }
     return arm(gateway, error);
 }
+bool NetworkGuard::refreshGatewayAddresses(const QUrl& gateway, QString& error)
+{
+    QMutexLocker lock(&m_mutex);
+    error.clear();
+    const auto host = gateway.host();
+    if (!m_armed || !m_requested || host.isEmpty() || !QHostAddress(host).isNull()
+        || m_policy.host.compare(host, Qt::CaseInsensitive) != 0 || !m_policy.interfaceName.isEmpty())
+        return false;
+    // A failed lookup keeps the pinned addresses.
+    auto fresh = lookupGatewayUnlocked(host, error);
+    if (!error.isEmpty() || fresh.isEmpty() || !m_requested) {
+        error.clear();
+        return false;
+    }
+    auto current = m_policy.addresses;
+    std::sort(fresh.begin(), fresh.end());
+    std::sort(current.begin(), current.end());
+    if (fresh == current)
+        return false;
+    auto next = m_policy;
+    next.addresses = fresh;
+    return apply(next, false, error);
+}
 QStringList NetworkGuard::lookupGatewayUnlocked(const QString& host, QString& error)
 {
     const auto servers = m_dnsServers.isEmpty() ? WindowsDnsBootstrap::systemServers() : m_dnsServers;
@@ -735,12 +759,24 @@ bool NetworkGuard::disable(QString& error)
 bool NetworkGuard::disableUnlocked(QString& error)
 {
     m_requested = false;
-    if (!save(error) || !m_windows->remove(error))
+    // Record OFF first so a crash in between cannot re-arm on restart, but a
+    // full disk or an unusable state directory must not keep the network
+    // blocked: OFF, recovery and uninstall all end here. Remove our filters
+    // regardless and report the failed write afterwards.
+    QString saveError;
+    const bool saved = save(saveError);
+    if (!m_windows->remove(error))
         return false;
     m_armed = false;
     m_hasTunnel = false;
     m_policy = {};
-    return verifyUnlocked(error);
+    if (!verifyUnlocked(error))
+        return false;
+    if (!saved) {
+        error = "Protection removed, but the OFF state could not be saved: " + saveError;
+        return false;
+    }
+    return true;
 }
 bool NetworkGuard::verifyUnlocked(QString& error)
 {

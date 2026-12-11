@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cstring>
+#include <algorithm>
 #endif
 
 namespace {
@@ -722,6 +723,30 @@ bool NetworkGuard::prepareConnection(const QUrl& gateway, QString& error)
         if (!m_armed) { error.clear(); return true; }
     }
     return arm(gateway, error);
+}
+
+bool NetworkGuard::refreshGatewayAddresses(const QUrl& gateway, QString& error)
+{
+    error.clear();
+    QMutexLocker lock(&m_mutex);
+    const auto host = gateway.host();
+    QHostAddress literal;
+    if (!m_armed || !m_requested || host.isEmpty() || literal.setAddress(host)
+        || m_policy.host.compare(host, Qt::CaseInsensitive) != 0 || !m_policy.interfaceName.isEmpty())
+        return false;
+    auto processLock = transaction(error);
+    if (!processLock) return false;
+    // A failed lookup keeps the pinned addresses; only a firewall problem
+    // while removing the temporary DNS access is reported.
+    auto fresh = lookupGatewayUnlocked(host, error);
+    if (!error.isEmpty() || fresh.isEmpty() || !m_requested) return false;
+    auto current = m_policy.addresses;
+    std::sort(fresh.begin(), fresh.end());
+    std::sort(current.begin(), current.end());
+    if (fresh == current) return false;
+    auto next = m_policy;
+    next.addresses = fresh;
+    return apply(next, true, error);
 }
 
 bool NetworkGuard::armPinned(const Policy& policy, QString& error)

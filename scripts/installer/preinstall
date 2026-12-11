@@ -13,6 +13,12 @@ fi
 . "$script_dir/requirements.conf"
 actual_os=$(/usr/bin/sw_vers -productVersion)
 actual_arch=$(/usr/bin/uname -m)
+# Installer runs package scripts under Rosetta when the distribution does not
+# declare arm64 (macOS 26 and earlier). A translated shell reports x86_64 on
+# Apple Silicon, so ask the kernel about the hardware instead of the process.
+if [ "$actual_arch" = x86_64 ] && [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || :)" = 1 ]; then
+    actual_arch=arm64
+fi
 case " $OCGUI_PAYLOAD_ARCHS " in
     *" $actual_arch "*) ;;
     *) printf 'OPENCONNECT_INSTALL_FAILED stage=preflight: requires %s; this Mac reports %s. Existing installation was not stopped.\n' "$OCGUI_PAYLOAD_ARCHS" "$actual_arch" >&2; exit 1 ;;

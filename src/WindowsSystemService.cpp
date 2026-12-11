@@ -525,10 +525,11 @@ int WindowsSystemService::recover()
     if (!IsUserAnAdmin())
         return 1;
     QString error;
-    if (!protectDirectory(error)) {
+    // An unusable state directory is reported, but recovery still removes the
+    // filters: this command is the way out of a blocked network.
+    const bool storage = protectDirectory(error);
+    if (!storage)
         std::fprintf(stderr, "Recovery storage: %s\n", qPrintable(error));
-        return 1;
-    }
     SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     SC_HANDLE service = manager ? OpenServiceW(manager, name, SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_START) : nullptr;
     SERVICE_STATUS state{};
@@ -549,7 +550,7 @@ int WindowsSystemService::recover()
     }
     if (manager)
         CloseServiceHandle(manager);
-    return ok ? 0 : 1;
+    return ok && storage ? 0 : 1;
 }
 
 int WindowsSystemService::uninstall()

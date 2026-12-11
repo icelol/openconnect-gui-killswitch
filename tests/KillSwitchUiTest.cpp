@@ -9,8 +9,10 @@
 #include "server_storage.h"
 #include "VpnProgress.h"
 #include "vpninfo.h"
+#include "VpnTunnelParameters.h"
 #include <QCheckBox>
 #include <QComboBox>
+#include <QInputDialog>
 #include <QLabel>
 #include <QPromise>
 #include <QPushButton>
@@ -755,6 +757,204 @@ private slots:
         QCOMPARE(diagnostic.value("rootRules").toString(), pf.root);
         QVERIFY(!QJsonDocument(diagnostic).toJson().contains("token"));
         QVERIFY(pf.installed.isEmpty());
+    }
+
+    void savedProtectionIsAppliedLaterWhenTheFirstRestoreFailed()
+    {
+        QTemporaryDir directory; Firewall pf; QString error, recovery;
+        const auto boot = directory.filePath("boot.json");
+        NetworkGuard::Policy policy;
+        policy.host = "203.0.113.10"; policy.addresses = {"203.0.113.10"}; policy.udpPorts = {443};
+        QVERIFY(NetworkGuard::writeBootPolicy(boot, policy, true, error));
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json"), boot);
+        // The service started before the system loaded its PF ruleset.
+        const auto systemRules = pf.root;
+        pf.root.clear();
+        QVERIFY(!guard.restoreBootProtection(recovery));
+        QVERIFY(!recovery.isEmpty());
+        NetworkService service(&guard, getuid(), directory.filePath("control.sock"));
+        QVERIFY2(service.start(error, recovery), qPrintable(error));
+        service.m_monitor.stop();
+        QVERIFY(service.m_bootRestorePending);
+        QVERIFY(service.status().value("firewall").toObject().value("recoveryRequired").toBool());
+        service.retryBootRestore();
+        QTRY_VERIFY(service.m_bootRestore.isFinished());
+        QCoreApplication::processEvents();
+        QVERIFY(!guard.isArmed()); QVERIFY(service.m_bootRestorePending);
+        // Once the system rules exist, the monitor applies the saved ON.
+        pf.root = systemRules;
+        service.m_bootRestoreTicks = NetworkService::bootRestoreRetryTicks - 1;
+        service.m_monitor.start(1);
+        QTRY_VERIFY(guard.isArmed());
+        QTRY_VERIFY(!service.m_bootRestorePending);
+        service.m_monitor.stop();
+        const auto state = service.status().value("firewall").toObject();
+        QVERIFY(state.value("verified").toBool()); QVERIFY(state.value("requested").toBool());
+        QVERIFY(!state.value("recoveryRequired").toBool());
+        QVERIFY(state.value("error").toString().isEmpty());
+        QVERIFY(pf.installed.contains("ocgui_ks_block"));
+    }
+
+    void explicitOffStopsRetryingTheSavedProtection()
+    {
+        QTemporaryDir directory; Firewall pf; QString error, recovery;
+        const auto boot = directory.filePath("boot.json");
+        NetworkGuard::Policy policy;
+        policy.host = "203.0.113.10"; policy.addresses = {"203.0.113.10"}; policy.udpPorts = {443};
+        QVERIFY(NetworkGuard::writeBootPolicy(boot, policy, true, error));
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json"), boot);
+        const auto systemRules = pf.root;
+        pf.root.clear();
+        QVERIFY(!guard.restoreBootProtection(recovery));
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, getuid(), socket);
+        QVERIFY(service.start(error, recovery));
+        service.m_monitor.stop();
+        pf.root = systemRules;
+        NetworkClient client(nullptr, socket, getuid());
+        client.start(); QTRY_VERIFY(client.available());
+        client.request("firewall", {{"enabled", false}, {"gateway", ""}});
+        QTRY_VERIFY(!service.m_bootRestorePending);
+        QTRY_VERIFY(!service.status().value("firewall").toObject().value("busy").toBool());
+        service.m_bootRestoreTicks = NetworkService::bootRestoreRetryTicks;
+        service.m_monitor.start(1);
+        QTest::qWait(50);
+        service.m_monitor.stop();
+        QVERIFY(!guard.isArmed());
+        QVERIFY(pf.installed.isEmpty());
+    }
+
+    void protectionCanBeTurnedBackOnWhileTheVpnSessionLives()
+    {
+        QVERIFY(NetworkService::sameGateway("https://VPN.Example.test", "https://vpn.example.test:443"));
+        QVERIFY(!NetworkService::sameGateway("https://vpn.example.test:8443", "https://vpn.example.test"));
+        QVERIFY(!NetworkService::sameGateway("https://vpn.example.test", "https://other.example.test"));
+        QTemporaryDir directory; Firewall pf; QString error;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json")); guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, getuid(), socket, "https://203.0.113.10");
+        QVERIFY(service.start(error));
+        service.m_monitor.stop();
+        // A live session without a real VPN worker: it is never started.
+        auto session = new ServiceVpnSession(&guard, {}, &service);
+        service.m_session = session;
+        const auto release = qScopeGuard([&] { service.m_session = nullptr; delete session; });
+        NetworkClient client(nullptr, socket, getuid());
+        client.start(); QTRY_VERIFY(client.available());
+        QString failure = "pending";
+        const auto reply = [&](const QJsonObject&, const QString& message) { failure = message; };
+        client.request("firewall", {{"enabled", true}, {"gateway", "https://203.0.113.10"}}, reply);
+        QTRY_VERIFY(guard.isArmed()); QCOMPARE(failure, QString());
+        // The GUI sends no gateway with OFF.
+        client.request("firewall", {{"enabled", false}, {"gateway", ""}}, reply);
+        QTRY_VERIFY(!guard.isArmed());
+        failure = "pending";
+        client.request("firewall", {{"enabled", true}, {"gateway", "https://203.0.113.10:443"}}, reply);
+        QTRY_VERIFY(failure != "pending");
+        QCOMPARE(failure, QString());
+        QTRY_VERIFY(guard.isArmed());
+        // Another gateway still requires disconnecting first.
+        failure = "pending";
+        client.request("firewall", {{"enabled", true}, {"gateway", "https://203.0.113.99"}}, reply);
+        QTRY_VERIFY(failure.contains("Disconnect the current VPN"));
+        QVERIFY(pf.installed.contains("203.0.113.10"));
+    }
+
+    void passedCheckClearsAnEarlierFirewallError()
+    {
+        QTemporaryDir directory; Firewall pf; QString error;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json"));
+        QVERIFY2(guard.arm(QUrl("https://203.0.113.10"), error), qPrintable(error));
+        NetworkService service(&guard, getuid(), directory.filePath("control.sock"), "https://203.0.113.10");
+        QVERIFY(service.start(error));
+        service.m_monitor.stop();
+        service.m_error = "PF could not be inspected"; service.m_verified = false;
+        service.m_monitor.start(1);
+        QTRY_VERIFY(service.status().value("firewall").toObject().value("verified").toBool());
+        service.m_monitor.stop();
+        QVERIFY(service.status().value("firewall").toObject().value("error").toString().isEmpty());
+    }
+
+    void serverNetworkParametersCannotCarryCommandText()
+    {
+        using VpnTunnelParameters::firstInvalid;
+        oc_split_include route{"192.0.2.0/255.255.255.0", nullptr};
+        oc_split_include route6{"2001:db8::/32", &route};
+        oc_split_include searchDomain{"corp.example.test", nullptr};
+        oc_ip_info good{};
+        good.addr = "192.0.2.2"; good.netmask = "255.255.255.0";
+        good.addr6 = "2001:db8::2"; good.netmask6 = "2001:db8::2/64";
+        good.dns[0] = "192.0.2.53"; good.dns[1] = "2001:db8::53"; good.nbns[0] = "192.0.2.54";
+        good.domain = "example.test, corp.example.test"; good.mtu = 1406;
+        good.proxy_pac = "https://proxy.example.test/proxy.pac";
+        good.split_includes = &route6; good.split_dns = &searchDomain;
+        QCOMPARE(firstInvalid(good), QString());
+        oc_ip_info empty{};
+        QCOMPARE(firstInvalid(empty), QString());
+
+        // The Windows script places these values into "cmd /C" command lines.
+        auto bad = good; bad.dns[1] = "192.0.2.53&calc.exe";
+        QCOMPARE(firstInvalid(bad), QString("DNS server"));
+        bad = good; bad.dns[0] = "192.0.2.53|whoami";
+        QCOMPARE(firstInvalid(bad), QString("DNS server"));
+        bad = good; bad.nbns[2] = "192.0.2.54\"&x&\"";
+        QCOMPARE(firstInvalid(bad), QString("WINS server"));
+        bad = good; bad.addr6 = "2001:db8::2&x";
+        QCOMPARE(firstInvalid(bad), QString("IPv6 address"));
+        bad = good; bad.netmask6 = "2001:db8::2/64 store=active&x";
+        QCOMPARE(firstInvalid(bad), QString("IPv6 prefix"));
+        bad = good; bad.addr = "192.0.2.2 255.255.255.0&x";
+        QCOMPARE(firstInvalid(bad), QString("address"));
+        bad = good; bad.netmask = "255.255.255.0^x";
+        QCOMPARE(firstInvalid(bad), QString("netmask"));
+        bad = good; bad.domain = "example.test\nd.add evil";
+        QCOMPARE(firstInvalid(bad), QString("default domain"));
+        bad = good; bad.domain = "example.test;x";
+        QCOMPARE(firstInvalid(bad), QString("default domain"));
+        bad = good; bad.proxy_pac = "https://proxy.example.test/$(x)";
+        QCOMPARE(firstInvalid(bad), QString("proxy configuration URL"));
+        oc_split_include badRoute{"192.0.2.0/24&x", nullptr};
+        bad = good; bad.split_includes = &badRoute;
+        QCOMPARE(firstInvalid(bad), QString("included route"));
+        bad = good; bad.split_excludes = &badRoute;
+        QCOMPARE(firstInvalid(bad), QString("excluded route"));
+        bad = good; bad.mtu = 70000;
+        QCOMPARE(firstInvalid(bad), QString("MTU"));
+    }
+
+    void lostServiceIsNotShownAsConnectedAndQuitDoesNotWaitForIt()
+    {
+        QTemporaryDir directory; Firewall pf; QString error;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json")); guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        auto service = std::make_unique<NetworkService>(&guard, getuid(), socket, "https://203.0.113.10");
+        QVERIFY(service->start(error));
+        auto client = new NetworkClient(nullptr, socket, getuid());
+        MainWindow window(nullptr, false, {}, nullptr, client);
+        window.show();
+        QTRY_VERIFY(client->available());
+        auto button = window.findChild<QPushButton*>("connectionButton");
+        service->sessionEvent({{"event", "connected"}, {"ip", "10.23.0.2"}});
+        QTRY_COMPARE(button->text(), QString("Disconnect"));
+        QCOMPARE(window.m_remoteVpnState, int(STATUS_CONNECTED));
+        // A question from the service must not outlive the service.
+        service->sessionEvent({{"event", "auth"}, {"challenge", "c1"}, {"title", "VPN"}, {"label", "Password"}, {"secret", true}});
+        service->m_owner = service->m_clients.value(0);
+        service->sessionEvent({{"event", "auth"}, {"challenge", "c1"}, {"title", "VPN"}, {"label", "Password"}, {"secret", true}});
+        QTRY_VERIFY(window.findChild<QInputDialog*>());
+        service.reset(); // the service process is gone, and the tunnel with it
+        QTRY_COMPARE(button->text(), QString("Connect"));
+        QCOMPARE(window.m_remoteVpnState, int(STATUS_DISCONNECTED));
+        QVERIFY(window.findChild<QLabel*>("vpnPhaseLabel")->text().contains("неизвестно"));
+        QTRY_VERIFY(!window.findChild<QInputDialog*>());
+        // Quit asks to disconnect; an unreachable service must not turn that
+        // into an error dialog that blocks leaving the application.
+        QObject::disconnect(&window, &MainWindow::connectionErrorChanged, &window, nullptr);
+        QSignalSpy failures(&window, &MainWindow::connectionErrorChanged);
+        window.quitAfterDisconnect();
+        QCoreApplication::processEvents();
+        QVERIFY(window.m_quitRequested);
+        QCOMPARE(failures.count(), 0);
     }
 };
 

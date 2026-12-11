@@ -34,7 +34,7 @@ cp -X "$project_dir/README.ru.md" "$support/README.ru.md"
 cp -X "$project_dir/VERSION" "$support/VERSION"
 cp -X "$project_dir/scripts/installer/preinstall" "$scripts/preinstall"
 cp -X "$project_dir/scripts/installer/postinstall" "$scripts/postinstall"
-python3 - "$app" "$scripts/requirements.conf" <<'PY'
+python3 - "$app" "$scripts/requirements.conf" "$project_dir/scripts/installer/Distribution.xml" "$stage/Distribution.xml" <<'PY'
 import pathlib, plistlib, re, subprocess, sys
 app = pathlib.Path(sys.argv[1])
 with (app / 'Contents/Info.plist').open('rb') as stream:
@@ -45,6 +45,14 @@ binary = app / 'Contents/MacOS' / info['CFBundleExecutable']
 archs = subprocess.check_output(['/usr/bin/lipo', '-archs', str(binary)], text=True).split()
 assert archs and set(archs) <= {'arm64', 'x86_64'}
 pathlib.Path(sys.argv[2]).write_text("OCGUI_MINIMUM_MACOS='" + minimum + "'\nOCGUI_PAYLOAD_ARCHS='" + ' '.join(archs) + "'\n")
+# Installer must run the scripts natively and reject an older macOS before
+# anything is extracted; both values come from the payload measured above.
+distribution = pathlib.Path(sys.argv[3]).read_text(encoding='utf-8')
+for name, value in (('@OCGUI_PAYLOAD_ARCHS@', ','.join(archs)), ('@OCGUI_MINIMUM_MACOS@', minimum)):
+    assert distribution.count(name) == 1, 'Distribution template lacks ' + name
+    distribution = distribution.replace(name, value)
+assert '@OCGUI_' not in distribution
+pathlib.Path(sys.argv[4]).write_text(distribution, encoding='utf-8')
 PY
 chmod 644 "$scripts/requirements.conf"
 chmod 755 "$scripts/preinstall" "$scripts/postinstall" "$support/recover-killswitch.sh" "$support/clean-macos-all.sh"
@@ -74,6 +82,6 @@ pkgbuild --nopayload --scripts "$remove_scripts" \
     "$stage/Remove.pkg"
 cp -X "$project_dir/scripts/installer/welcome.html" "$resources/"
 product="$dist_dir/OpenConnect-GUI-KillSwitch-Setup-$(uname -m)-v$release_version.pkg"
-productbuild --distribution "$project_dir/scripts/installer/Distribution.xml" \
+productbuild --distribution "$stage/Distribution.xml" \
     --package-path "$stage" --resources "$resources" "$product"
 (cd "$dist_dir" && shasum -a 256 "$(basename "$product")") > "$product.sha256"

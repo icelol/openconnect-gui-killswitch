@@ -13,6 +13,25 @@ distribution = ET.parse(root / "scripts/installer/Distribution.xml").getroot()
 for package in distribution.findall("pkg-ref"):
     assert package.attrib["version"] == version, "Installer version differs from VERSION"
 assert "v" + version in distribution.findtext("title"), "Installer title has wrong version"
+# Filled from the payload at build time; a literal value here could disagree
+# with the binaries that are actually packaged.
+assert distribution.find("options").attrib.get("hostArchitectures") == "@OCGUI_PAYLOAD_ARCHS@", \
+    "Installer must declare payload architectures so scripts run natively"
+assert distribution.find("volume-check/allowed-os-versions/os-version").attrib.get("min") == "@OCGUI_MINIMUM_MACOS@", \
+    "Installer must reject an unsupported macOS before extraction"
+# Every bundled macOS library is built from these pinned inputs.
+import json
+dependencies = json.loads((root / "scripts/macos-dependencies.json").read_text())
+assert re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", dependencies["minimum_macos"]), "Invalid minimum macOS"
+assert dependencies["vpnc_script"]["url"].startswith("https://"), "Insecure vpnc-script URL"
+assert re.fullmatch(r"[a-f0-9]{64}", dependencies["vpnc_script"]["sha256"]), "Invalid vpnc-script SHA-256"
+names = [component["name"] for component in dependencies["components"]]
+assert len(names) == len(set(names)), "Duplicate macOS dependency"
+for component in dependencies["components"]:
+    assert component["files"] and component["sources"], "Incomplete macOS dependency: " + component["name"]
+    for source in component["sources"]:
+        assert source["url"].startswith("https://"), "Insecure source URL: " + component["name"]
+        assert re.fullmatch(r"[a-f0-9]{64}", source["sha256"]), "Invalid source SHA-256: " + component["name"]
 for folder in ("src", "scripts", "tests"):
     for path in (root / folder).rglob("*"):
         if not path.is_file():

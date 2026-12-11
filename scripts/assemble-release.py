@@ -55,7 +55,7 @@ else:
     files = [{'name': name, 'bytes': (dist / name).stat().st_size, 'sha256': digest(dist / name)}
              for name in binaries + sources + reports]
     manifest = {'schema': 1, 'version': version, 'commit': commit,
-                'platforms': ['Windows x64', 'macOS Apple Silicon 27+'], 'files': files}
+                'platforms': ['Windows x64', 'macOS Apple Silicon ' + json.loads((root / 'scripts/macos-dependencies.json').read_text())['minimum_macos'] + '+'], 'files': files}
     manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
     names = binaries + sources + reports + [manifest_path.name]
     (dist / 'SHA256SUMS').write_text(''.join(digest(dist / name) + '  ' + name + '\n' for name in names))

@@ -8,6 +8,8 @@ import subprocess
 import sys
 
 app = Path(sys.argv[1]).resolve()
+# Optional deployment floor: no bundled binary may require a newer macOS.
+floor = tuple(map(int, sys.argv[2].split("."))) if len(sys.argv) > 2 else None
 frameworks = app / "Contents/Frameworks"
 executable_dir = app / "Contents/MacOS"
 magic = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
@@ -48,13 +50,30 @@ for path in app.rglob("*"):
             failures.append(f"{path.relative_to(app)}: missing dependency {dependency}")
     build = subprocess.check_output(["/usr/bin/xcrun", "vtool", "-show-build", str(path)], text=True)
     for version in re.findall(r"\bminos\s+([0-9.]+)", build):
-        minimum = max(minimum, tuple(map(int, version.split("."))))
+        required = tuple(map(int, version.split(".")))
+        minimum = max(minimum, required)
+        if floor and required > floor:
+            failures.append(f"{path.relative_to(app)}: requires macOS {version}, above the floor {sys.argv[2]}")
+    if floor and not re.search(r"\bminos\s+[0-9.]+", build):
+        failures.append(f"{path.relative_to(app)}: no minimum macOS recorded")
 
 with (app / "Contents/Info.plist").open("rb") as file:
     info = plistlib.load(file)
 declared = tuple(map(int, info["LSMinimumSystemVersion"].split(".")))
 if declared < minimum:
     failures.append(f"Info.plist claims {declared}, bundled binaries require {minimum}")
+if floor and declared != floor:
+    failures.append(f"Info.plist claims {declared}, the build floor is {floor}")
+
+# The root service runs this script for every connection: it must be the
+# pinned upstream revision and it must be present.
+import hashlib
+pinned = json.loads((Path(__file__).resolve().parent / "macos-dependencies.json").read_text())["vpnc_script"]["sha256"]
+script = app / "Contents/Resources/vpnc-script"
+if not script.is_file():
+    failures.append("Contents/Resources/vpnc-script is missing")
+elif floor and hashlib.sha256(script.read_bytes()).hexdigest() != pinned:
+    failures.append("Contents/Resources/vpnc-script is not the pinned revision")
 
 print(json.dumps({"macho_files": count, "minimum_macos": ".".join(map(str, minimum)),
     "declared_minimum": info["LSMinimumSystemVersion"], "errors": failures}, indent=2))

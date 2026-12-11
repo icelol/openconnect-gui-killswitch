@@ -95,8 +95,11 @@ if [ -d "$misplaced" ] && [ ! -L "$misplaced" ]; then
     fi
 fi
 stage=login-agent
-if [ ! -d "$agent_dir" ]; then /usr/bin/install -d -m 755 -o "$desktop_uid" "$agent_dir"; fi
-/usr/bin/install -m 644 -o "$desktop_uid" "$support/net.openconnect-vpn.killswitch.gui.plist" "$agent"
+# Write into the home directory with the desktop user's own rights. The link
+# checks above ran earlier; a path swapped since then must not turn into a
+# root-created file owned by that user somewhere else.
+if [ ! -d "$agent_dir" ]; then /usr/bin/sudo -u "$desktop_user" /bin/mkdir -m 755 "$agent_dir"; fi
+/usr/bin/sudo -u "$desktop_user" /usr/bin/install -m 644 "$support/net.openconnect-vpn.killswitch.gui.plist" "$agent"
 /bin/launchctl bootout "gui/$desktop_uid/net.openconnect-vpn.killswitch.gui" 2>/dev/null || :
 /bin/launchctl bootstrap "gui/$desktop_uid" "$agent"
 printf '%s\n' 'PASS: authenticated network controls available; GUI displays the separately verified firewall state.'

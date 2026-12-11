@@ -1,5 +1,17 @@
 History of user-visible changes.
 
+## [v1.3.0](docs/releases/v1.3.0.md)
+
+- macOS: one build for macOS 14.4 and newer; every bundled library is built from pinned sources instead of package-manager bottles.
+- Security: server-provided network parameters are validated before the privileged network script runs (Windows command injection as SYSTEM); the root service no longer trusts CA, PKCS#11 or TLS configuration from a user-writable directory; the network script is pinned by hash.
+- Reliability: a saved ON that could not be applied at service start is retried; pinned gateway addresses are refreshed when they stop answering; protection can be re-enabled without dropping the VPN.
+- GUI: no stale "connected" state when the service is lost; Quit works without the service; quick connect uses the corrected address.
+- Installers: macOS scripts run natively and refuse an unsupported macOS before extraction; Windows OFF/recovery no longer depend on writing the state file.
+
+## [v1.2.2](docs/releases/v1.2.2.md)
+
+- macOS installer recovery with a damaged existing configuration; architecture and minimum macOS preflight.
+
 ## [v1.2.1](docs/releases/v1.2.1.md)
 
 - Unified Windows x64 and macOS Apple Silicon release, versioned downloads and EN/RU guides.

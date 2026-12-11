@@ -49,6 +49,7 @@ StoredServer::StoredServer()
 
 void StoredServer::clear_password()
 {
+    this->m_password.fill(QChar(0)); // detaches first if shared, then wipes our buffer
     this->m_password.clear();
 }
 

@@ -1,14 +1,14 @@
 # OpenConnect GUI + Kill Switch
 
-**Стабильный релиз 1.2.2 — Windows x64 и macOS Apple Silicon.**
+**Стабильный релиз 1.3.0 — Windows x64 и macOS Apple Silicon.**
 Системный kill switch с отдельными Connect/Disconnect.
 
 | Система | Скачать | Инструкция |
 | --- | --- | --- |
-| Windows x64 | [Установщик EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.2.2/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.2.2.exe) | [RU](docs/windows.ru.md) · [EN](docs/windows.md) |
-| macOS Apple Silicon, 27+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.2.2/OpenConnect-GUI-KillSwitch-arm64-v1.2.2.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.2.2/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.2.2.pkg) | [EN/RU](docs/macos-killswitch.md) |
+| Windows x64 | [Установщик EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.0/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.3.0.exe) | [RU](docs/windows.ru.md) · [EN](docs/windows.md) |
+| macOS Apple Silicon, 14.4+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.0/OpenConnect-GUI-KillSwitch-arm64-v1.3.0.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.0/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.3.0.pkg) | [EN/RU](docs/macos-killswitch.md) |
 
-[Все файлы релиза, исходники и SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.2.2).
+[Все файлы релиза, исходники и SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.3.0).
 Перед обновлением или удалением в Windows выберите **Quit** в меню значка в трее: крестик окна может только свернуть программу.
 
 **Индикатор службы и диагностика.** Индикатор **«Служба»**
@@ -75,7 +75,7 @@ OpenConnect работает с SSL VPN. Для OpenVPN `.ovpn` и WireGuard н�
 
 ## Установка и работа
 
-Готовая сборка рассчитана на **Apple Silicon и macOS 27 и новее**. Homebrew и Python
+Готовая сборка рассчитана на **Apple Silicon и macOS 14.4 и новее**. Homebrew и Python
 на компьютере сотрудника не нужны.
 
 1. Скачайте PKG из [релизов](https://github.com/icelol/openconnect-gui-killswitch/releases).

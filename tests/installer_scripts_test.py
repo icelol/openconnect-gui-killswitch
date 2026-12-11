@@ -14,13 +14,14 @@ class InstallerScriptsTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.base = pathlib.Path(self.directory.name)
         self.calls = self.base / "calls.txt"
-        self.env = dict(os.environ, TEST_OS="27.2.1", TEST_ARCH="arm64", FAIL="")
+        self.env = dict(os.environ, TEST_OS="27.2.1", TEST_ARCH="arm64", TEST_ARM64_HW="1", FAIL="")
         self.stub = self.base / "command"
         self.stub.write_text("""#!/bin/sh
 printf '%s\\n' "$*" >> 'CALLS'
 case "$1" in
  sw_vers) printf '%s\\n' "$TEST_OS" ;;
  uname) printf '%s\\n' "$TEST_ARCH" ;;
+ sysctl) if [ -n "$TEST_ARM64_HW" ]; then printf '%s\\n' "$TEST_ARM64_HW"; else exit 1; fi ;;
  stat) printf '501\\n' ;;
  id) printf 'fixtureuser\\n' ;;
  dscl) printf 'NFSHomeDirectory: HOME\\n' ;;
@@ -48,13 +49,17 @@ exit 0
         calls = self.calls.read_text() if self.calls.exists() else ""
         return result, calls
 
-    def preinstall(self, version="27.2.1", arch="arm64", requirements=True):
-        self.env.update(TEST_OS=version, TEST_ARCH=arch)
+    def preinstall(self, version="27.2.1", arch="arm64", requirements=True, arm64_hardware=None):
+        if arm64_hardware is None:
+            arm64_hardware = arch == "arm64"
+        # An Intel Mac has no hw.optional.arm64 key: sysctl fails without output.
+        self.env.update(TEST_OS=version, TEST_ARCH=arch, TEST_ARM64_HW="1" if arm64_hardware else "")
         if requirements:
             (self.base / "requirements.conf").write_text(
                 "OCGUI_MINIMUM_MACOS='27.0'\nOCGUI_PAYLOAD_ARCHS='arm64'\n")
         script = (ROOT / "scripts/installer/preinstall").read_text()
         for command, kind in (("/usr/bin/sw_vers", "sw_vers"), ("/usr/bin/uname", "uname"),
+                              ("/usr/sbin/sysctl", "sysctl"),
                               ("/bin/launchctl", "launchctl"), ("/usr/bin/killall", "killall")):
             script = self.replace_command(script, command, kind)
         return self.execute(script, "preinstall")
@@ -80,6 +85,7 @@ exit 0
         for command, kind in (("/usr/bin/stat", "stat"), ("/usr/bin/id", "id"),
                               ("/usr/bin/dscl", "dscl"), ("/usr/libexec/PlistBuddy", "plist"),
                               ("/usr/sbin/chown", "chown"), ("/usr/bin/install", "install"),
+                              ("/usr/bin/sudo", "sudo"), ("/bin/mkdir", "mkdir"),
                               ("/bin/launchctl", "launchctl"), ("/bin/rm", "rm")):
             script = self.replace_command(script, command, kind)
         return self.execute(script, "postinstall")
@@ -104,6 +110,27 @@ exit 0
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("x86_64", result.stderr)
         self.assertNotIn("launchctl", calls)
+
+    def test_rosetta_shell_on_apple_silicon_is_not_reported_as_intel(self):
+        # Installer on macOS 26 ran the scripts translated: uname said x86_64.
+        result, calls = self.preinstall("27.2.1", arch="x86_64", arm64_hardware=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("arch=arm64", result.stdout)
+        self.calls.unlink()
+        result, calls = self.preinstall("26.5.2", arch="x86_64", arm64_hardware=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("macOS 27.0 or later", result.stderr)
+        self.assertNotIn("x86_64", result.stderr)
+        self.assertNotIn("launchctl", calls)
+
+    def test_login_agent_is_written_with_the_desktop_users_rights(self):
+        result, calls = self.postinstall()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        written = [line for line in calls.splitlines() if "net.openconnect-vpn.killswitch.gui.plist" in line
+                   and " install " in line]
+        self.assertEqual(len(written), 1, calls)
+        self.assertTrue(written[0].startswith("sudo -u fixtureuser "), written[0])
+        self.assertNotIn(" -o ", written[0])
 
     def test_missing_requirements_never_stops_client(self):
         result, calls = self.preinstall(requirements=False)

@@ -57,6 +57,10 @@ public:
     bool isRequested() const;
     // Connect never arms the firewall or refuses merely because a route is down.
     bool prepareConnection(const QUrl& gateway, QString& error);
+    // The pinned gateway addresses did not answer. Resolve the host again
+    // through the root-only DNS exception and re-pin; true only when the
+    // addresses changed. Connect itself stays independent of DNS.
+    bool refreshGatewayAddresses(const QUrl& gateway, QString& error);
     static bool readBootPolicy(const QString& path, Policy& policy, bool& enabled, QString& error);
     static bool writeBootPolicy(const QString& path, const Policy& policy, bool enabled, QString& error);
     bool attachTunnel(const QString& name, const QString& ipv4,

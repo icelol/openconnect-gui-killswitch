@@ -33,13 +33,17 @@ required = {'gmp', 'gnutls', 'icu', 'libidn2', 'lz4', 'nettle', 'p11-kit'}
 assert notices['schema'] == 1
 assert {entry['package'] for entry in notices['dependencies']} == required
 notice_count = 0
+# An MSYS2 packaging-only revision can change without changing the upstream
+# notices. A new upstream version requires reviewing and refreshing them.
+# Report every outdated package at once: each build costs a full CI run.
+outdated = []
 for entry in notices['dependencies']:
     package = 'mingw-w64-ucrt-x86_64-' + entry['package']
     installed = provenance['packages'][package]['version']
-    # An MSYS2 packaging-only revision can change without changing the upstream
-    # notices. A new upstream version requires reviewing and refreshing them.
-    assert re.fullmatch(re.escape(package + ' ' + entry['upstream_version']) + r'-[0-9]+', installed), \
-        'Review upstream notices after dependency update: ' + package
+    if not re.fullmatch(re.escape(package + ' ' + entry['upstream_version']) + r'-[0-9]+', installed):
+        outdated.append(installed + ' (notices are for ' + entry['upstream_version'] + ')')
+assert not outdated, 'Review upstream notices after dependency update: ' + '; '.join(outdated)
+for entry in notices['dependencies']:
     assert entry['upstream_source'].startswith('https://') and entry['notices']
     for notice in entry['notices']:
         name = notice['file']

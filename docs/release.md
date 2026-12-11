@@ -31,8 +31,19 @@ organization-specific profiles never belong in source, installers or reports.
 нет. После публикации заново скачайте файлы и проверьте хеши, тег и исходники.
 Уже опубликованные файлы старых релизов сохраняются.
 
-For a macOS compatibility build, set `OCGUI_DEPLOYMENT_TARGET` explicitly. If an
-active Homebrew library has a higher minimum OS, use a compatible installed keg
-with `OCGUI_LZ4_PREFIX` when applicable, or build on the minimum supported OS.
-The package audit must pass; do not lower Info.plist without rebuilding or selecting
-compatible binaries. The source inventory identifies actual Mach-O inputs by UUID.
+## Minimum macOS and libraries
+
+One macOS build serves every supported system version. The floor is
+`minimum_macos` in `scripts/macos-dependencies.json` (14.4, the Qt 6.12 floor).
+Package-manager bottles are never bundled: they target the build host's macOS
+and fail to load on an older system. `scripts/build-macos-deps.py` builds Qt,
+OpenSSL, GnuTLS and the other libraries from the pinned sources in that file
+into `build/deps/macos-<version>` without changing system directories or
+Homebrew; C libraries use the oldest installed SDK. Homebrew provides build
+tools only: `cmake`, `ninja`, `pkg-config`, `libtool`, `ca-certificates`.
+
+The build fails if any bundled file requires a newer macOS than the floor
+(`verify-macos-bundle.py`) or strongly binds a system symbol missing from the
+old SDK (`audit-macos-symbols.py`). These checks do not replace installation on
+real Macs running each supported macOS. `OCGUI_DEPLOYMENT_TARGET`,
+`OCGUI_DEPS_SDK` and `OCGUI_QT_SDK` override the floor and SDKs for one build.

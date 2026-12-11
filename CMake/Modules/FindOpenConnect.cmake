@@ -53,6 +53,12 @@ if(CMAKE_CROSSCOMPILING OR NOT WIN32 OR OCGUI_SYSTEM_DEPS)
 	endif()
 endif()
 
+if(OCGUI_VPNC_SCRIPT)
+	# Release builds pass the pinned, hash-verified script. Never bundle the
+	# copy that happens to be installed on the build host.
+	set(OPENCONNECT_VPNC_SCRIPT "${OCGUI_VPNC_SCRIPT}")
+endif()
+
 if(OPENCONNECT_FOUND)
 	if(NOT OpenConnect_FIND_QUIETLY)
 		message(STATUS "Found OpenConnect ${OPENCONNECT_VERSION}: ${OPENCONNECT_LIBRARIES}")

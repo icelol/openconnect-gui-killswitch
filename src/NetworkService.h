@@ -71,6 +71,7 @@ public:
     bool start(QString& error, const QString& recoveryError = {});
     QJsonObject status() const;
     static bool validGateway(const QString& candidate, QString& error);
+    static bool sameGateway(const QString& first, const QString& second);
     static bool supportedProtocol(const QString& protocol);
 signals:
     void changed();
@@ -82,6 +83,7 @@ private:
     void reply(QLocalSocket*, const QJsonValue& id, const QJsonObject& result, const QString& error = {});
     void broadcast();
     void changeFirewall();
+    void retryBootRestore();
     void startVpn();
     void sessionEvent(const QJsonObject&);
     NetworkGuard* m_guard;
@@ -99,6 +101,11 @@ private:
     quint64 m_generation = 0, m_revision = 0;
     QFuture<FirewallResult> m_firewallTask;
     QFuture<QString> m_verification;
+    QFuture<FirewallResult> m_bootRestore;
+    // Monitor ticks (3 s each) between attempts to apply a saved ON policy.
+    static constexpr int bootRestoreRetryTicks = 5;
+    bool m_bootRestorePending = false;
+    int m_bootRestoreTicks = 0;
     QTimer m_monitor;
     QElapsedTimer m_uptime, m_phaseTime;
     QFuture<QJsonObject> m_diagnostics;

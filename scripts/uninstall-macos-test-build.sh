@@ -94,9 +94,11 @@ lsregister='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 if [ "$desktop_uid" -ge 500 ]; then
     /bin/launchctl asuser "$desktop_uid" /usr/bin/sudo -u "$desktop_user" "$lsregister" -u /Applications/OpenConnect-GUI-KillSwitch.app 2>/dev/null || :
     if [ -L "$desktop_home/.Trash" ]; then printf '%s\n' 'Unsafe Trash path' >&2; exit 1; fi
-    if [ ! -d "$desktop_home/.Trash" ]; then /usr/bin/install -d -m 700 -o "$desktop_uid" "$desktop_home/.Trash"; fi
-    trash="$desktop_home/.Trash/OpenConnect-cleanup-$(date +%Y%m%d-%H%M%S)-$$"
-    /usr/bin/install -d -m 700 -o "$desktop_uid" "$trash"
+    # Everything under the home directory is created with the desktop user's
+    # own rights and an unpredictable name: a link planted there can then only
+    # redirect that user's writes, never a root chown or mkdir.
+    if [ ! -d "$desktop_home/.Trash" ]; then /usr/bin/sudo -u "$desktop_user" /bin/mkdir -m 700 "$desktop_home/.Trash"; fi
+    trash=$(/usr/bin/sudo -u "$desktop_user" /usr/bin/mktemp -d "$desktop_home/.Trash/OpenConnect-cleanup.XXXXXXXX")
     for search in "$desktop_home/Documents/openconnect-gui-killswitch" "$desktop_home/Downloads" "$desktop_home/Applications" "$desktop_home/Documents/openconnect-gui-killswitch-public"; do
         if [ -d "$search" ] && [ ! -L "$search" ]; then
             /usr/bin/find "$search" -type d -name '*.app' -prune -exec /bin/sh "$0" --trash-test-copies "$desktop_uid" "$desktop_home" "$trash" {} + 2>/dev/null || printf 'Copies could not all be inspected under: %s\n' "$search" >&2
@@ -105,19 +107,32 @@ if [ "$desktop_uid" -ge 500 ]; then
 fi
 
 # Each target is an exact, project-owned path. Never remove shared parents.
+# Paths in the home directory are removed with the desktop user's own rights,
+# so a planted link there cannot aim a root deletion at another location.
+if [ "$desktop_uid" -ge 500 ]; then
+    for target in \
+        "$desktop_home/Library/LaunchAgents/net.openconnect-vpn.killswitch.gui.plist" \
+        "$desktop_home/Library/Preferences/com.openconnect-gui-team.OpenConnect-GUI-KillSwitch.plist" \
+        "$desktop_home/Library/Preferences/com.openconnect-gui-team.OpenConnect-GUI-KillSwitch-Preview.plist" \
+        "$desktop_home/Library/Application Support/OpenConnect-GUI Team/OpenConnect VPN + Kill Switch" \
+        "$desktop_home/Library/Caches/OpenConnect-GUI Team/OpenConnect VPN + Kill Switch" \
+        "$desktop_home/Library/Logs/OpenConnect-GUI-KillSwitch" \
+        "$desktop_home/Library/Saved Application State/net.openconnect-vpn.gui.killswitch.savedState"; do
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            if /usr/bin/sudo -u "$desktop_user" /bin/rm -rf -- "$target"; then
+                printf 'Removed: %s\n' "$target"
+            else
+                printf 'Could not remove: %s\n' "$target" >&2
+            fi
+        fi
+    done
+fi
 for target in \
     /Applications/OpenConnect-GUI-KillSwitch.app \
     /Library/PrivilegedHelperTools/OpenConnect-KillSwitch \
     '/Library/Application Support/OpenConnect-GUI-KillSwitch' \
     /Library/LaunchDaemons/net.openconnect-vpn.killswitch.boot.plist \
     /Library/LaunchDaemons/net.openconnect-vpn.killswitch.service.plist \
-    "$desktop_home/Library/LaunchAgents/net.openconnect-vpn.killswitch.gui.plist" \
-    "$desktop_home/Library/Preferences/com.openconnect-gui-team.OpenConnect-GUI-KillSwitch.plist" \
-    "$desktop_home/Library/Preferences/com.openconnect-gui-team.OpenConnect-GUI-KillSwitch-Preview.plist" \
-    "$desktop_home/Library/Application Support/OpenConnect-GUI Team/OpenConnect VPN + Kill Switch" \
-    "$desktop_home/Library/Caches/OpenConnect-GUI Team/OpenConnect VPN + Kill Switch" \
-    "$desktop_home/Library/Logs/OpenConnect-GUI-KillSwitch" \
-    "$desktop_home/Library/Saved Application State/net.openconnect-vpn.gui.killswitch.savedState" \
     /var/root/Library/Preferences/com.openconnect-gui-team.OpenConnect-GUI-KillSwitch.plist \
     /var/root/Library/Preferences/com.openconnect-gui-team.OpenConnect-GUI-KillSwitch-Preview.plist \
     '/var/root/Library/Application Support/OpenConnect-GUI Team/OpenConnect VPN + Kill Switch' \

@@ -173,6 +173,8 @@ private:
     NetworkClient* m_networkClient = nullptr;
     int m_remoteVpnState = -1;
     bool m_connectRequestPending = false;
+    bool m_quitRequested = false;
+    void quitAfterDisconnect();
     bool m_confirmedArmed = false;
     bool m_serviceResponding = false;
     qint64 m_serviceLatency = -1;

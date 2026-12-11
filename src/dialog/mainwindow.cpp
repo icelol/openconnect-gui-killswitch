@@ -223,9 +223,7 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
     connect(ui->actionQuit, &QAction::triggered,
         [=]() {
             if (m_trayIcon && m_disconnectAction->isEnabled()) {
-                connect(this, &MainWindow::readyToShutdown,
-                    qApp, &QApplication::quit);
-                on_disconnectClicked();
+                quitAfterDisconnect();
             } else {
                 qApp->quit();
             }
@@ -531,8 +529,18 @@ void MainWindow::initializeNetworkClient(NetworkClient* client)
         m_serviceResponding = false; updateServiceIndicator();
         ui->killSwitchStatusLabel->setText(error);
         // Keep the last confirmed indicator. Losing IPC never means OFF.
-        QSignalBlocker blocker(ui->killSwitchCheckBox);
-        ui->killSwitchCheckBox->setChecked(m_confirmedArmed);
+        {
+            QSignalBlocker blocker(ui->killSwitchCheckBox);
+            ui->killSwitchCheckBox->setChecked(m_confirmedArmed);
+        }
+        // The tunnel lives in the service. Without the service nothing
+        // confirms a connection, and a pending question cannot be answered.
+        emit cancelAuthDialogs();
+        if (m_remoteVpnState != STATUS_DISCONNECTED && m_remoteVpnState != -1) {
+            m_remoteVpnState = STATUS_DISCONNECTED;
+            changeStatus(STATUS_DISCONNECTED);
+        }
+        ui->vpnPhaseLabel->setText(tr("VPN: состояние неизвестно — служба недоступна"));
     });
     connect(m_networkClient, &NetworkClient::notification, this, [this](const QJsonObject& event) {
         const auto kind = event.value("event").toString();
@@ -556,7 +564,8 @@ void MainWindow::initializeNetworkClient(NetworkClient* client)
             connect(this, &MainWindow::cancelAuthDialogs, dialog, &QDialog::reject);
             connect(dialog, &QDialog::finished, this, [this, dialog, event](int result) {
                 m_networkClient->request("auth", {{"challenge", event.value("challenge")},
-                    {"accepted", result == QDialog::Accepted}, {"answer", dialog->textValue()}});
+                    {"accepted", result == QDialog::Accepted},
+                    {"answer", result == QDialog::Accepted ? dialog->textValue() : QString()}});
                 dialog->setTextValue({}); dialog->deleteLater();
             });
             dialog->show();
@@ -1121,12 +1130,22 @@ fail: // LCA: drop this 'goto' and optimize values...
     delete vpninfo;
 }
 
+// Quit must not depend on a disconnect that cannot be confirmed: when the
+// service does not answer, the application still exits.
+void MainWindow::quitAfterDisconnect()
+{
+    m_quitRequested = true;
+    connect(this, &MainWindow::readyToShutdown, qApp, &QApplication::quit, Qt::UniqueConnection);
+    on_disconnectClicked();
+}
+
 void MainWindow::on_disconnectClicked()
 {
     emit cancelAuthDialogs();
     if (m_networkClient) {
         m_networkClient->request("disconnect", {}, [this](const QJsonObject&, const QString& error) {
-            if (!error.isEmpty()) connectionError(error);
+            if (error.isEmpty()) return;
+            if (m_quitRequested) qApp->quit(); else connectionError(error);
         });
         return;
     }
@@ -1213,6 +1232,11 @@ void MainWindow::on_connectClicked()
             //dialog saves the host, so we load again
             name = dialog.getNewProfileName();
             ss->load(name);
+            // The address may have been corrected in the dialog: connect to
+            // the gateway that was saved, not to the text typed before it.
+            const auto saved = ss->get_server_gateway();
+            const QUrl corrected(saved.contains("https://", Qt::CaseInsensitive) ? saved : "https://" + saved);
+            if (!saved.isEmpty() && corrected.isValid()) turl = corrected;
         }
 
         if (name.compare(ui->serverList->currentText()) != 0) {
@@ -1326,9 +1350,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
         event->accept();
 
         if (m_trayIcon && m_disconnectAction->isEnabled()) {
-            connect(this, &MainWindow::readyToShutdown,
-                qApp, &QApplication::quit);
-            on_disconnectClicked();
+            quitAfterDisconnect();
         } else {
             qApp->quit();
         }
@@ -1525,11 +1547,12 @@ void MainWindow::on_actionRemoveSelectedProfile_triggered()
 {
     QMessageBox mbox;
     mbox.setText(tr("Are you sure you want to remove '%1' host?").arg(ui->serverList->currentText()));
-    mbox.setStandardButtons(QMessageBox::Cancel | QMessageBox::Ok);
+    mbox.setStandardButtons(QMessageBox::Cancel);
     mbox.setDefaultButton(QMessageBox::Cancel);
-    mbox.addButton(tr("Remove"), QMessageBox::DestructiveRole);
+    const auto remove = mbox.addButton(tr("Remove"), QMessageBox::DestructiveRole);
+    mbox.exec();
 
-    if (mbox.exec() == QMessageBox::Ok) {
+    if (mbox.clickedButton() == remove) {
         OcSettings settings;
         QString prefix = PREFIX;
         for (const auto& key : settings.allKeys()) {

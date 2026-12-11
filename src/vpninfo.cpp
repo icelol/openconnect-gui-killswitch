@@ -18,6 +18,7 @@
  */
 
 #include "vpninfo.h"
+#include "VpnTunnelParameters.h"
 #include "NetworkGuard.h"
 #include "VpnCallbacks.h"
 #include "VpnProgress.h"
@@ -609,8 +610,10 @@ int VpnInfo::connect()
         openconnect_set_cafile(vpninfo, ca_file.toUtf8().data());
 #ifdef Q_OS_MACOS
     } else {
-        // Homebrew GnuTLS has a compiled-in trust-store path. Include public
-        // roots so the packaged app does not require Homebrew on another Mac.
+        // The bundled GnuTLS has no usable system trust store: its compiled-in
+        // path is a root-owned directory that normally does not exist, so a
+        // user-writable file can never add a trusted CA to the root service.
+        // The public roots shipped inside the application are the trust anchor.
         const auto roots = QCoreApplication::applicationDirPath()
             + QStringLiteral("/../Resources/ca-bundle.crt");
         if (QFileInfo::exists(roots))
@@ -644,11 +647,31 @@ int VpnInfo::connect()
         return ret;
     }
 
+    // The session cookie authenticates everything from here on. The service
+    // never stores credentials, so do not keep the typed password in memory
+    // for the lifetime of the connection either.
+    if (callbacks) {
+        ss->clear_password();
+        password_set = 0;
+    }
+
     if (callbacks) callbacks->phase("tunnel");
     ret = openconnect_make_cstp_connection(vpninfo);
     if (ret != 0) {
         this->last_err = QObject::tr("Error establishing the CSTP channel");
         return ret;
+    }
+
+    if (callbacks) {
+        // Checked before the tunnel is configured: the network script runs with
+        // the service's privileges and receives these server-provided values.
+        const struct oc_ip_info* parameters = nullptr;
+        const auto invalid = openconnect_get_ip_info(vpninfo, &parameters, nullptr, nullptr) != 0 || !parameters
+            ? QStringLiteral("tunnel parameters") : VpnTunnelParameters::firstInvalid(*parameters);
+        if (!invalid.isEmpty()) {
+            last_err = QObject::tr("The VPN server sent an invalid network parameter (%1); the connection was refused.").arg(invalid);
+            return -1;
+        }
     }
 
     if (killSwitch) {

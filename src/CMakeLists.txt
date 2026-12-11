@@ -40,6 +40,7 @@ set(${PROJECT_NAME}_SRCS
     NetworkClient.cpp
     NetworkClient.h
     VpnCallbacks.h
+    VpnTunnelParameters.h
     dialog/KillSwitchToggle.h
     NetworkGuard.h
     MacBootGuard.h
@@ -296,5 +297,5 @@ install(CODE "
         set(BU_CHMOD_BUNDLE_ITEMS on)
     endif()
     fixup_bundle(\"${APPS}\" \"${additionalLib}\" \"${libSearchDirs}\")
-    " DESTINATION . COMPONENT App
+    " COMPONENT App
 )

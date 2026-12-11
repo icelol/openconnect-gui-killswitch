@@ -1,8 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>OpenConnect v1.2.2 — установка и удаление</title>
+    <title>OpenConnect v1.3.0 — установка и удаление</title>
     <welcome file="welcome.html" mime-type="text/html"/>
-    <options customize="always" require-scripts="true"/>
+    <!-- Both placeholders are filled from the actual payload by
+         build-macos-installer.sh. Without hostArchitectures Installer treats
+         the package as Intel-only and runs its scripts under Rosetta. -->
+    <options customize="always" require-scripts="true" hostArchitectures="@OCGUI_PAYLOAD_ARCHS@"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="@OCGUI_MINIMUM_MACOS@"/>
+        </allowed-os-versions>
+    </volume-check>
     <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
     <choices-outline>
         <line choice="install"/>
@@ -20,6 +28,6 @@
             description="Снять собственную блокировку, удалить службы, приложение, настройки, кэши и журналы; тестовые копии перенести в Корзину. Cisco AnyConnect и другие VPN-клиенты сохраняются.">
         <pkg-ref id="net.openconnect-vpn.gui.killswitch.remove"/>
     </choice>
-    <pkg-ref id="net.openconnect-vpn.gui.killswitch" version="1.2.2" onConclusion="none">Install.pkg</pkg-ref>
-    <pkg-ref id="net.openconnect-vpn.gui.killswitch.remove" version="1.2.2" onConclusion="none">Remove.pkg</pkg-ref>
+    <pkg-ref id="net.openconnect-vpn.gui.killswitch" version="1.3.0" onConclusion="none">Install.pkg</pkg-ref>
+    <pkg-ref id="net.openconnect-vpn.gui.killswitch.remove" version="1.3.0" onConclusion="none">Remove.pkg</pkg-ref>
 </installer-gui-script>

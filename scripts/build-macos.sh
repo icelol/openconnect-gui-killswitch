@@ -10,24 +10,42 @@ release_version=$(cat "$project_dir/VERSION")
 python3 "$project_dir/scripts/validate-release.py"
 build_dir="$project_dir/build"
 dist_dir="$project_dir/dist"
-target_version=${OCGUI_DEPLOYMENT_TARGET:-"$(sw_vers -productVersion | cut -d. -f1).0"}
+# One build serves every supported macOS: the floor comes from the dependency
+# manifest, not from the build host. All bundled libraries are built from
+# pinned sources for that floor into a private prefix.
+target_version=${OCGUI_DEPLOYMENT_TARGET:-"$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["minimum_macos"])' "$project_dir/scripts/macos-dependencies.json")"}
+OCGUI_DEPLOYMENT_TARGET=$target_version
 MACOSX_DEPLOYMENT_TARGET=$target_version
-export MACOSX_DEPLOYMENT_TARGET
+export OCGUI_DEPLOYMENT_TARGET MACOSX_DEPLOYMENT_TARGET
 
-for program in cmake ninja macdeployqt brew python3; do
+for program in cmake ninja glibtool pkg-config brew python3; do
     if ! command -v "$program" >/dev/null 2>&1; then
         printf 'Missing build dependency: %s\n' "$program" >&2
         exit 1
     fi
 done
 
+OCGUI_DEPS_SDK=$(python3 "$project_dir/scripts/build-macos-deps.py" --deps-sdk)
+export OCGUI_DEPS_SDK
+python3 "$project_dir/scripts/build-macos-deps.py"
+OCGUI_DEPS_PREFIX="$project_dir/build/deps/macos-$target_version"
+export OCGUI_DEPS_PREFIX
+if [ ! -x "$OCGUI_DEPS_PREFIX/bin/macdeployqt" ]; then
+    printf '%s\n' 'The private dependency prefix is incomplete.' >&2; exit 1
+fi
+PATH="$OCGUI_DEPS_PREFIX/bin:$PATH"
+export PATH
 sh "$project_dir/scripts/build-openconnect.sh"
-PKG_CONFIG_PATH="$project_dir/build/deps/openconnect/lib/pkgconfig:$project_dir/build/deps/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-export PKG_CONFIG_PATH
+# Only the private prefix and the pinned OpenConnect are visible to the build.
+PKG_CONFIG_LIBDIR="$project_dir/build/deps/openconnect/lib/pkgconfig:$OCGUI_DEPS_PREFIX/lib/pkgconfig"
+export PKG_CONFIG_LIBDIR
+unset PKG_CONFIG_PATH
 
-cmake -U 'OPENCONNECT_*' -U 'pkgcfg_lib_OPENCONNECT_*' \
-    -S "$project_dir" -B "$build_dir" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET="$target_version"
+cmake --fresh -S "$project_dir" -B "$build_dir" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET="$target_version" \
+    -DCMAKE_PREFIX_PATH="$OCGUI_DEPS_PREFIX" \
+    -DOCGUI_VPNC_SCRIPT="$OCGUI_DEPS_PREFIX/etc/vpnc/vpnc-script" \
+    -DCMAKE_IGNORE_PREFIX_PATH='/opt/homebrew;/usr/local;/opt/local'
 if ! grep -q '^#define OCGUI_HAVE_TLS12_API' "$build_dir/src/config.h"; then
     printf '%s\n' 'Release requires the pinned OpenConnect compatibility API.' >&2; exit 1
 fi
@@ -49,28 +67,15 @@ cp -X "$project_dir/docs/third-party/qt-solutions-BSD-3-Clause.txt" "$app/Conten
 cp -X "$project_dir/patches/openconnect-9.21-tls12-policy.patch" "$app/Contents/Resources/licenses/"
 cp -X "$project_dir/patches/openconnect-9.21-ucrt.patch" "$app/Contents/Resources/licenses/"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $release_version" "$app/Contents/Info.plist"
-macdeployqt "$app" -no-codesign -verbose=1 -libpath="$(brew --prefix qtsvg)/lib"
-if [ -n "${OCGUI_LZ4_PREFIX:-}" ]; then
-    # Qt may copy an opt-identity keg without rewriting the explicitly pinned
-    # load command. Confirm the copied UUID before making that command relative.
-    python3 - "$OCGUI_LZ4_PREFIX/lib/liblz4.1.dylib" "$app" <<'PYLZ4'
-import pathlib, re, subprocess, sys
-original = pathlib.Path(sys.argv[1])
-app = pathlib.Path(sys.argv[2])
-def uuids(path):
-    value = subprocess.check_output(['/usr/bin/otool', '-l', str(path)], text=True)
-    return set(re.findall(r'\buuid\s+([0-9A-Fa-f-]{36})', value))
-assert uuids(original) and uuids(original) == uuids(app / 'Contents/Frameworks/liblz4.1.dylib'), 'Wrong LZ4 input copied'
-subprocess.run(['/usr/bin/install_name_tool', '-change', str(original), '@loader_path/liblz4.1.dylib',
-    str(app / 'Contents/Frameworks/libopenconnect.5.dylib')], check=True)
-PYLZ4
-fi
+macdeployqt "$app" -no-codesign -verbose=1 -libpath="$OCGUI_DEPS_PREFIX/lib"
 # Remove build-host search paths and provide the packaged dependency root.
 python3 "$project_dir/scripts/relocate-macos-bundle.py" "$app"
-python3 "$project_dir/scripts/package-macos-dependencies.py" "$app"
+python3 "$project_dir/scripts/package-macos-dependencies.py" "$app" "$OCGUI_DEPS_PREFIX"
 codesign --force --deep --sign - "$app"
 codesign --verify --deep --strict "$app"
-python3 "$project_dir/scripts/verify-macos-bundle.py" "$app"
+python3 "$project_dir/scripts/verify-macos-bundle.py" "$app" "$target_version"
+# Strongly bound system symbols must exist in the oldest installed SDK too.
+python3 "$project_dir/scripts/audit-macos-symbols.py" "$app" "$OCGUI_DEPS_SDK"
 sh "$project_dir/scripts/build-macos-installer.sh" "$app"
 
 stage=$(mktemp -d "$dist_dir/dmg-stage.XXXXXX")

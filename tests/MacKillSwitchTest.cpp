@@ -760,6 +760,49 @@ private slots:
         pf.releaseFails = false;
         QVERIFY(guard.disable(error));
     }
+
+    void unreachablePinnedGatewayIsResolvedAgainWithoutOpeningTheNetwork()
+    {
+        QTemporaryDir directory; FakePf pf; QString error;
+        QStringList answer{"203.0.113.30"};
+        bool blockedDuringLookup = true;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json"),
+            directory.filePath("boot.json"), {},
+            [&](const QString&, const QStringList&, QString&) {
+                blockedDuringLookup = blockedDuringLookup && pf.installed.contains("ocgui_ks_block");
+                return answer;
+            }, {"192.0.2.53"});
+        const QUrl gateway("https://vpn.example.test");
+        QVERIFY2(guard.arm(gateway, error), qPrintable(error));
+        QVERIFY(pf.installed.contains("203.0.113.30"));
+        // Connect itself never performs a lookup while the endpoint is pinned.
+        const auto lookups = pf.calls.count(":prune-states");
+        QVERIFY(guard.prepareConnection(gateway, error));
+        // The same answer, an empty answer and an unrelated host change nothing.
+        QVERIFY(!guard.refreshGatewayAddresses(gateway, error)); QVERIFY(error.isEmpty());
+        answer.clear();
+        QVERIFY(!guard.refreshGatewayAddresses(gateway, error)); QVERIFY(error.isEmpty());
+        answer = QStringList{"203.0.113.31"};
+        QVERIFY(!guard.refreshGatewayAddresses(QUrl("https://other.example.test"), error));
+        QVERIFY(pf.installed.contains("203.0.113.30"));
+        // The gateway moved: only its exception changes, the block stays.
+        QVERIFY2(guard.refreshGatewayAddresses(gateway, error), qPrintable(error));
+        QVERIFY(pf.installed.contains("203.0.113.31"));
+        QVERIFY(!pf.installed.contains("203.0.113.30"));
+        QVERIFY(!pf.installed.contains("ocgui_ks_dns"));
+        QVERIFY(pf.installed.contains("ocgui_ks_block"));
+        QVERIFY(blockedDuringLookup);
+        QVERIFY(pf.calls.count(":prune-states") > lookups);
+        QVERIFY(guard.verify(error));
+        NetworkGuard::Policy saved; bool enabled = false;
+        QVERIFY(NetworkGuard::readBootPolicy(directory.filePath("boot.json"), saved, enabled, error));
+        QVERIFY(enabled); QCOMPARE(saved.addresses, QStringList{"203.0.113.31"});
+        // OFF is never undone and a literal address is never looked up.
+        QVERIFY(guard.disable(error));
+        answer = QStringList{"203.0.113.32"};
+        QVERIFY(!guard.refreshGatewayAddresses(gateway, error));
+        QVERIFY(pf.installed.isEmpty());
+    }
 };
 
 QTEST_GUILESS_MAIN(MacKillSwitchTest)

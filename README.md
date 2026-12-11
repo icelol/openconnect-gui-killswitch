@@ -1,14 +1,14 @@
 # OpenConnect GUI + Kill Switch
 
-**Stable release 1.2.2 — Windows x64 and macOS Apple Silicon.**
+**Stable release 1.3.0 — Windows x64 and macOS Apple Silicon.**
 A system-wide kill switch with independent Connect/Disconnect controls.
 
 | Platform | Download | Guide |
 | --- | --- | --- |
-| Windows x64 | [Setup EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.2.2/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.2.2.exe) | [EN](docs/windows.md) · [RU](docs/windows.ru.md) |
-| macOS Apple Silicon, 27+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.2.2/OpenConnect-GUI-KillSwitch-arm64-v1.2.2.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.2.2/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.2.2.pkg) | [EN/RU](docs/macos-killswitch.md) |
+| Windows x64 | [Setup EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.0/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.3.0.exe) | [EN](docs/windows.md) · [RU](docs/windows.ru.md) |
+| macOS Apple Silicon, 14.4+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.0/OpenConnect-GUI-KillSwitch-arm64-v1.3.0.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.0/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.3.0.pkg) | [EN/RU](docs/macos-killswitch.md) |
 
-[All release files, source and SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.2.2).
+[All release files, source and SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.3.0).
 Before updating or removing on Windows, choose **Quit** in the tray menu; the window close button may only minimize it.
 
 **Service health is visible in the GUI.** Authenticated status is checked every
@@ -52,7 +52,7 @@ implemented in the privileged-service flow.
 
 ## Install and use
 
-The prebuilt package targets **Apple Silicon and macOS 27 or newer**. Homebrew and
+The prebuilt package targets **Apple Silicon and macOS 14.4 or newer**. Homebrew and
 Python are not required on the computer running the installed application.
 
 1. Download and open the PKG from [Releases](https://github.com/icelol/openconnect-gui-killswitch/releases).
@@ -133,8 +133,7 @@ Enter the macOS administrator password only in the local system prompt.
 On an Apple Silicon Mac with Xcode Command Line Tools, Homebrew and Python 3:
 
 ```sh
-brew install cmake ninja pkg-config qtbase qtsvg qtscxml openconnect gnutls spdlog ca-certificates
-export PATH="$(brew --prefix qtbase)/bin:$PATH"
+brew install cmake ninja pkg-config libtool ca-certificates
 ./scripts/build-macos.sh
 ```
 
@@ -165,9 +164,8 @@ GPL-2.0-or-later. Based on OpenConnect-GUI 1.6.2. Original author notices and
 third-party license notices are preserved; see [UPSTREAM.md](UPSTREAM.md),
 [AUTHORS](AUTHORS) and [LICENSE.txt](LICENSE.txt).
 
-
 ## Kill switch operation and security review / Работа и безопасность
 
 - [Operation, manual OFF and recovery (RU)](docs/killswitch-operation.ru.md).
 - [Network/security audit and improvement plan (RU)](docs/network-security-review.ru.md).
-- [Unreleased fixes / Ещё не выпущенные исправления](docs/unreleased.md).
+- [Detailed change notes / Подробные записи изменений (RU)](docs/unreleased.md).

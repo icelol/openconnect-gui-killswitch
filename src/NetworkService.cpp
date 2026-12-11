@@ -172,7 +172,9 @@ bool ServiceVpnSession::input(const QString& title, const QString& label, const 
     while (!m_answered && !m_cancelled && !deadline.hasExpired())
         m_answerReady.wait(&m_lock, deadline);
     const bool ok = m_answered && m_accepted && !m_cancelled;
-    answer = ok ? m_answer : QString();
+    // Hand the caller its own buffer: an implicitly shared copy would make
+    // fill() below detach and wipe nothing.
+    answer = ok ? QString(m_answer.constData(), m_answer.size()) : QString();
     m_challenge.clear(); m_answer.fill(QChar(0)); m_answer.clear();
     return ok;
 }
@@ -219,38 +221,56 @@ void ServiceVpnSession::phase(const QString& phase)
 
 void ServiceVpnSession::run()
 {
-    auto profile = new StoredServer;
-    profile->set_server_gateway(m_profile.value("gateway").toString());
-    profile->set_protocol_name(m_profile.value("protocol").toString("anyconnect"));
-    profile->set_proxy(false);
-    profile->set_username(m_profile.value("username").toString().left(1024));
-    profile->set_groupname(m_profile.value("group").toString().left(1024));
-    profile->set_disable_udp(m_profile.value("disableUdp").toBool());
-    profile->set_tls12_only(m_profile.value("tls12Only").toBool());
-    profile->set_legacy_auth(m_profile.value("legacyAuth").toBool());
-    profile->set_reconnect_timeout(qBound(1, m_profile.value("reconnectTimeout").toInt(300), 3600));
-    profile->set_dtls_reconnect_timeout(qBound(1, m_profile.value("dtlsPeriod").toInt(25), 120));
-    // Credentials are requested over authenticated IPC and retained only in
-    // this process/session. No service-side QSettings writes or shell input.
-    try {
-        VpnInfo vpn("AnyConnect-compatible OpenConnect GUI VPN Agent", profile,
-            static_cast<VpnCallbacks*>(this));
-        profile = nullptr; // VpnInfo owns it now.
-        vpn.killSwitch = m_guard;
-        vpn.setUrl(QUrl(m_profile.value("gateway").toString()));
-        { QMutexLocker lock(&m_lock); m_fd = vpn.get_cmd_fd(); }
-        // Destroy this binding before VpnInfo closes the descriptor, including
-        // during exceptions. A recycled fd must never receive our commands.
-        const auto unbind = qScopeGuard([this] { QMutexLocker lock(&m_lock); m_fd = -1; });
-        if (m_cancelled) cancel();
-        if (!m_cancelled) {
-            const int result = vpn.connect();
-            if (result == 0 && !m_cancelled) vpn.mainloop();
-            else if (!m_cancelled) error(vpn.last_err);
+    const QUrl gateway(m_profile.value("gateway").toString());
+    // One retry only: when the pinned gateway addresses did not answer and a
+    // fresh lookup returned different ones (the gateway moved, or the first
+    // lookup happened behind a captive portal).
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto profile = new StoredServer;
+        profile->set_server_gateway(m_profile.value("gateway").toString());
+        profile->set_protocol_name(m_profile.value("protocol").toString("anyconnect"));
+        profile->set_proxy(false);
+        profile->set_username(m_profile.value("username").toString().left(1024));
+        profile->set_groupname(m_profile.value("group").toString().left(1024));
+        profile->set_disable_udp(m_profile.value("disableUdp").toBool());
+        profile->set_tls12_only(m_profile.value("tls12Only").toBool());
+        profile->set_legacy_auth(m_profile.value("legacyAuth").toBool());
+        profile->set_reconnect_timeout(qBound(1, m_profile.value("reconnectTimeout").toInt(300), 3600));
+        profile->set_dtls_reconnect_timeout(qBound(1, m_profile.value("dtlsPeriod").toInt(25), 120));
+        bool retry = false;
+        // Credentials are requested over authenticated IPC and retained only in
+        // this process/session. No service-side QSettings writes or shell input.
+        try {
+            VpnInfo vpn("AnyConnect-compatible OpenConnect GUI VPN Agent", profile,
+                static_cast<VpnCallbacks*>(this));
+            profile = nullptr; // VpnInfo owns it now.
+            vpn.killSwitch = m_guard;
+            vpn.setUrl(gateway);
+            { QMutexLocker lock(&m_lock); m_fd = vpn.get_cmd_fd(); }
+            // Destroy this binding before VpnInfo closes the descriptor, including
+            // during exceptions. A recycled fd must never receive our commands.
+            const auto unbind = qScopeGuard([this] { QMutexLocker lock(&m_lock); m_fd = -1; });
+            if (m_cancelled) cancel();
+            if (!m_cancelled) {
+                const int result = vpn.connect();
+                if (result == 0 && !m_cancelled) vpn.mainloop();
+                else if (!m_cancelled) {
+                    QString refreshError;
+                    // Nothing was typed yet, so repeating the attempt cannot
+                    // resend or re-prompt for credentials.
+                    retry = attempt == 0 && !vpn.authFormSeen
+                        && m_guard->refreshGatewayAddresses(gateway, refreshError);
+                    if (!refreshError.isEmpty()) firewallError(refreshError);
+                    if (!retry) error(vpn.last_err);
+                }
+            }
+        } catch (const std::exception& exception) {
+            delete profile;
+            error(QString::fromUtf8(exception.what()));
         }
-    } catch (const std::exception& exception) {
-        delete profile;
-        error(QString::fromUtf8(exception.what()));
+        if (!retry || m_cancelled) break;
+        QString cleanup;
+        if (!m_guard->lockTunnel(cleanup)) { firewallError(cleanup); break; }
     }
     QString cleanup;
     if (!m_guard->lockTunnel(cleanup)) firewallError(cleanup);
@@ -265,13 +285,22 @@ NetworkService::NetworkService(NetworkGuard* guard, NetworkServiceIdentity allow
     connect(&m_server, &QLocalServer::newConnection, this, &NetworkService::accept);
     connect(&m_monitor, &QTimer::timeout, this, [this] {
         if (m_session && m_vpnState == "connected") m_session->requestStats();
+        if (m_bootRestorePending && !m_busy && !m_bootRestore.isRunning()
+            && ++m_bootRestoreTicks >= bootRestoreRetryTicks) {
+            m_bootRestoreTicks = 0;
+            retryBootRestore();
+            return;
+        }
         if (m_busy || m_recoveryRequired || m_verification.isRunning() || !m_guard->isArmed()) return;
         auto watcher = new QFutureWatcher<QString>(this);
         connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
             const auto error = watcher->result(); watcher->deleteLater();
             if (!m_busy && m_guard->isArmed()) {
                 m_verified = error.isEmpty();
-                if (!error.isEmpty()) m_error = error;
+                // A passed check describes the present state: an earlier
+                // failure must not stay on screen after it is gone.
+                if (error.isEmpty()) { m_error.clear(); m_firewallErrorAction.clear(); }
+                else m_error = error;
                 broadcast();
             }
         });
@@ -280,14 +309,61 @@ NetworkService::NetworkService(NetworkGuard* guard, NetworkServiceIdentity allow
     });
 }
 
+// The saved ON policy could not be applied when the service started, for
+// example because the system PF ruleset was not loaded yet. Keep trying until
+// it is applied or the user gives any firewall command: a single early failure
+// must not leave the network open for the whole uptime.
+void NetworkService::retryBootRestore()
+{
+    const auto generation = m_generation;
+    auto watcher = new QFutureWatcher<FirewallResult>(this);
+    connect(watcher, &QFutureWatcher<FirewallResult>::finished, this, [this, watcher, generation] {
+        const auto result = watcher->result(); watcher->deleteLater();
+        // A user command issued meanwhile owns the outcome and its own report.
+        if (generation != m_generation || !m_bootRestorePending) return;
+        if (!result.error.isEmpty()) {
+            if (m_error != result.error) { m_error = result.error; broadcast(); }
+            return;
+        }
+        m_bootRestorePending = false;
+        m_desired = m_guard->isRequested();
+        m_verified = result.verified;
+        m_recoveryRequired = !m_verified;
+        m_error.clear(); m_firewallErrorAction.clear();
+        std::fprintf(stderr, "Firewall restored after a failed start: requested=%d armed=%d verified=%d\n",
+            int(m_desired), int(m_guard->isArmed()), int(m_verified));
+        broadcast();
+    });
+    m_bootRestore = QtConcurrent::run([this] {
+        FirewallResult result;
+        // restoreBootProtection re-reads the saved intent under the guard's
+        // lock, so an OFF chosen in the meantime is never undone here.
+        if (m_guard->restoreBootProtection(result.error) && m_guard->lockTunnel(result.error))
+            result.verified = m_guard->verify(result.error);
+        return result;
+    });
+    watcher->setFuture(m_bootRestore);
+}
+
 NetworkService::~NetworkService()
 {
     m_monitor.stop();
     if (m_session) { m_session->cancel(); m_session->wait(); }
     m_firewallTask.waitForFinished(); m_verification.waitForFinished(); m_diagnostics.waitForFinished();
+    m_bootRestore.waitForFinished();
     for (auto client : m_clients) { client->disconnect(this); client->abort(); }
     m_clients.clear();
     m_server.close();
+}
+
+// The same VPN endpoint may be spelled differently by the profile and by a
+// connect request (letter case, default port); the firewall policy is per
+// host and port.
+bool NetworkService::sameGateway(const QString& first, const QString& second)
+{
+    const QUrl a(first), b(second);
+    return a.scheme() == b.scheme() && a.host().compare(b.host(), Qt::CaseInsensitive) == 0
+        && a.port(443) == b.port(443);
 }
 
 bool NetworkService::validGateway(const QString& candidate, QString& error)
@@ -353,6 +429,8 @@ bool NetworkService::start(QString& error, const QString& recoveryError)
     // Recovery failures must never remove the control path needed to turn OFF.
     // Keep the failure visible; accepting IPC does not claim a working firewall.
     m_recoveryRequired = !recoveryError.isEmpty();
+    // Only a saved ON is retried; a failed cleanup for OFF stays a manual step.
+    m_bootRestorePending = m_recoveryRequired && m_guard->isRequested();
     m_verified = !m_recoveryRequired && m_guard->verify(error);
     if (!m_verified) m_error = recoveryError.isEmpty() ? error : recoveryError;
     m_monitor.start(3000);
@@ -471,10 +549,14 @@ void NetworkService::dispatch(QLocalSocket* socket, const QJsonObject& request)
             || (enabled && !gateway.isEmpty() && !validGateway(gateway, error))) {
             reply(socket, id, {}, error.isEmpty() ? "enabled must be boolean" : error); return;
         }
-        if (enabled && m_session && gateway != m_gateway) {
+        if (enabled && m_session && !sameGateway(gateway, m_gateway)) {
             reply(socket, id, {}, "Disconnect the current VPN before choosing another gateway"); return;
         }
-        m_desired = params.value("enabled").toBool(); m_gateway = gateway; ++m_generation;
+        // OFF carries no gateway. Keep the one a live session uses, otherwise
+        // protection could not be turned back ON until the VPN is dropped.
+        m_desired = enabled; ++m_generation;
+        if (enabled || !m_session) m_gateway = gateway;
+        m_bootRestorePending = false; // an explicit command replaces the saved intent
         m_guard->requestEnabled(m_desired); // OFF intent never waits for DNS/auth.
         std::fprintf(stderr, "Firewall request: enabled=%d\n", int(m_desired));
         reply(socket, id, {{"accepted", true}});
@@ -578,6 +660,8 @@ void NetworkService::sessionEvent(const QJsonObject& event)
     } else if (kind == "firewallError") {
         if (!event.value("message").toString().isEmpty()) {
             m_error = event.value("message").toString(); m_verified = false;
+        } else if (m_verified) {
+            m_error.clear(); m_firewallErrorAction.clear(); // the session reports recovery
         }
         broadcast();
     } else {

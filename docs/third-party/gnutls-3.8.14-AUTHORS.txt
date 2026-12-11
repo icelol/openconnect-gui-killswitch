@@ -4,13 +4,13 @@ Nikos Mavrogiannopoulos <nmav at gnutls.org>
 Simon Josefsson <jas at josefsson.org>
 Daiki Ueno <ueno at gnu.org>
 Dmitry Baryshkov <dbaryshkov at gmail.com>
-Alexander Sosedkin <asosedkin at redhat.com>
+Alexander Sosedkin <monk at unboiled.info>
 Tim Rühsen <tim.ruehsen at gmx.de>
 Ludovic Courtès <ludo at gnu.org>
 Zoltan Fridrich <zfridric at redhat.com>
 Timo Schulz <twoaday at gnutls.org>
-Jonathan Bastien-Filiatrault <joe at x2a.org>
 Andreas Metzler <ametzler at debian.org>
+Jonathan Bastien-Filiatrault <joe at x2a.org>
 Alon Bar-Lev <alon.barlev at gmail.com>
 Daniel Kahn Gillmor <dkg at fifthhorseman.net>
 František Krenželok <krenzelok.frantisek at gmail.com>
@@ -27,35 +27,36 @@ Anderson Toshiyuki Sasaki <ansasaki at redhat.com>
 Armin Burgmeier <armin at arbur.net>
 Andrew McDonald <admcd at gnutls.org>
 Fiona Klute <fiona.klute at gmx.de>
+d-Dudas <vid.dudas03 at gmail.com>
 Alex Gaynor <alex.gaynor at gmail.com>
 Ander Juaristi <a at juaristi.eus>
 Jiasheng Jiang <jian1000 at purdue.edu>
 Martin Ukrop <mukrop at redhat.com>
 Jaak Ristioja <jaak.ristioja at cyber.ee>
 Jakub Jelen <jjelen at redhat.com>
+Stanislav Zidek <szidek at redhat.com>
 Attila Molnar <attilamolnar at hush.com>
 Hugo Beauzée-Luyssen <hugo at beauzee.fr>
-Stanislav Zidek <szidek at redhat.com>
 Stefan Berger <stefanb at linux.ibm.com>
 Steve Lhomme <robux4 at ycbcr.xyz>
 xuraoqing <xuraoqing at huawei.com>
 Martin Sucha <anty.sk+git at gmail.com>
 David Woodhouse <dwmw2 at infradead.org>
 Maxim Cournoyer <maxim.cournoyer at gmail.com>
+Sahana Prasad <sahana at redhat.com>
 Bill Roberts <bill.roberts at arm.com>
+Ghadi Elie Rahme <ghadi.rahme at canonical.com>
 Jan Vcelak <jan.vcelak at nic.cz>
 Kevin Cernekee <cernekee at gmail.com>
 Nikolay Sivov <nsivov at codeweavers.com>
-Sahana Prasad <sahana at redhat.com>
 Tobias Heider <tobias.heider at canonical.com>
+Angel Yankov <angel.yankov at suse.com>
 Eric Blake <eblake at redhat.com>
 Maxim Cournoyer <maxim at guixotic.coop>
 Michael Catanzaro <mcatanzaro at gnome.org>
 Stefan Kangas <stefankangas at gmail.com>
 xuraoqing <609179072 at qq.com>
-Angel Yankov <angel.yankov at suse.com>
 Daniel Lenski <dlenski at gmail.com>
-Ghadi Elie Rahme <ghadi.rahme at canonical.com>
 JonasZhou <JonasZhou at zhaoxin.com>
 Stefan Sørensen <stefan.sorensen at spectralink.com>
 Adam Sampson <ats at offog.org>
@@ -64,6 +65,7 @@ Brad Hards <bradh at frogmouth.net>
 Dimitri John Ledkov <xnox at ubuntu.com>
 Hubert Kario <hkario at redhat.com>
 Michael Weiser <michael.weiser at gmx.de>
+Mohammadreza Khellat <mkhellat at gmail.com>
 Patrick Pelletier <code at funwithsoftware.org>
 Pedro Monreal <pmgdeb at gmail.com>
 Rolf Eike Beer <eike at sf-mail.de>
@@ -76,9 +78,11 @@ Wolfgang Meyer zu Bergsten <w.bergsten at sirrix.com>
 peonix <ajeetsinghchahar2 at gmail.com>
 Andrew Hamilton <adhamilt at gmail.com>
 Avinash Sonawane <rootkea at gmail.com>
+Brad Smith <brad at comstyle.com>
 Christian Grothoff <christian at grothoff.org>
 Clemens Lang <cllang at redhat.com>
 Daniel P. Berrange <berrange at redhat.com>
+Daniel P. Berrangé <berrange at redhat.com>
 David Dudas <david.dudas03 at e-uvt.ro>
 Dimitri Papadopoulos <3350651-DimitriPapadopoulos at users.noreply.gitlab.com>
 Evgeny Grin <k2k at narod.ru>
@@ -103,9 +107,7 @@ Alex Monk <krenair at gmail.com>
 Alistair Francis <alistair.francis at wdc.com>
 Benjamin Herrenschmidt <benh at kernel.crashing.org>
 Bernhard M. Wiedemann <bwiedemann at suse.de>
-Brad Smith <brad at comstyle.com>
 Craig Gallek <cgallek at gmail.com>
-Daniel P. Berrangé <berrange at redhat.com>
 David Caldwell <david at porkrind.org>
 Diego Elio Pettenò <flameeyes at flameeyes.eu>
 Elias Gustafsson <elias.skondal at gmail.com>
@@ -148,6 +150,7 @@ Adrian Bunk <bunk at debian.org>
 Alan Coopersmith <alan.coopersmith at oracle.com>
 Alban Crequy <alban.crequy at collabora.co.uk>
 Albrecht Dreß <albrecht.dress at arcor.de>
+Alejandro Pacheco <alepacheco99 at gmail.com>
 Aleksei Nikiforov <darktemplar at basealt.ru>
 Alexander Kanavin <alex.kanavin at gmail.com>
 Alexandre Bique <bique.alexandre at gmail.com>
@@ -163,10 +166,12 @@ Brian Wickman <bwickman97 at outlook.com>
 Carolin Latze <latze at angry-red-pla.net>
 Chen Hongzhi <hongzhi.chen at me.com>
 Chris Barry <chris at barry.im>
+Christian Häggström <kalvdans at gmail.com>
 Christopher Baines <mail at cbaines.net>
 Colin Walters <walters at verbum.org>
 Dan Fandrich <dan at coneharvesters.com>
 Daniel Schaefer <git at danielschaefer.me>
+David Dudas <vid.dudas03 at gmail.com>
 David Walker <david.walker at vcatechnology.com>
 David Weber <dave at veryflatcat.com>
 Dimitris Apostolou <dimitris.apostolou at icloud.com>
@@ -247,6 +252,7 @@ Ross Burton <ross.burton at arm.com>
 Ross Nicholson <phunkyfish at gmail.com>
 Rowan Thorpe <rowan at rowanthorpe.com>
 Rudi Heitbaum <rudi at heitbaum.com>
+Ryan Carsten Schmidt <git at ryandesign.com>
 SUMIT AGGARWAL <aggarwal.s at samsung.com>
 Sadie Powell <sadie at witchery.services>
 Saurav Babu <saurav.babu at samsung.com>
@@ -262,6 +268,7 @@ Tomas Mraz <tmraz at fedoraproject.org>
 Tristan Matthews <le.businessman at gmail.com>
 Werner Koch <wk at gnupg.org>
 Wilbur Wetterquarz <freaxmate at protonmail.com>
+Xuqing Yang <rigelyoung at icloud.com>
 Yuriy M. Kaminskiy <yumkam at gmail.com>
 chenjianhu <chenjianhu at kylinos.cn>
 fundawang <fundawang at yeah.net>
@@ -275,6 +282,7 @@ xinpeng.wang <wangxinpeng at uniontech.com>
 
 The translators list is autogenerated from po file history
 
+Alang Hsu 
 Benno Schulenberg 
 Cristian Othón Martínez Vera 
 Felipe Castro 
@@ -286,6 +294,7 @@ Petr Pisar
 Poesty Li 
 Rafael Fontenelle 
 Remus-Gabriel Chelu 
+Rihards Priedītis 
 Roland Illig 
 Sharuzzaman Ahmat Raslan 
 Stéphane Aulery 
