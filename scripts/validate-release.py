@@ -25,6 +25,8 @@ dependencies = json.loads((root / "scripts/macos-dependencies.json").read_text()
 assert re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", dependencies["minimum_macos"]), "Invalid minimum macOS"
 assert dependencies["vpnc_script"]["url"].startswith("https://"), "Insecure vpnc-script URL"
 assert re.fullmatch(r"[a-f0-9]{64}", dependencies["vpnc_script"]["sha256"]), "Invalid vpnc-script SHA-256"
+assert re.fullmatch(r"[a-f0-9]{64}", dependencies["vpnc_script"]["patched_sha256"]), "Invalid patched vpnc-script SHA-256"
+assert (root / dependencies["vpnc_script"]["patch"]).is_file(), "vpnc-script patch is missing"
 names = [component["name"] for component in dependencies["components"]]
 assert len(names) == len(set(names)), "Duplicate macOS dependency"
 for component in dependencies["components"]:

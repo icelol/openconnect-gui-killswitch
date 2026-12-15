@@ -160,8 +160,10 @@ for name, value in build_inputs.items():
 vpnc = manifest['vpnc_script']
 vpnc_data = (cache / vpnc['sha256']).read_bytes()
 assert sha(vpnc_data) == vpnc['sha256'], 'Cached vpnc-script SHA-256 mismatch'
-assert sha((resources / 'vpnc-script').read_bytes()) == vpnc['sha256'], 'Bundled vpnc-script is not the pinned revision'
+assert sha((resources / 'vpnc-script').read_bytes()) == vpnc['patched_sha256'], 'Bundled vpnc-script is not the pinned revision'
 members['vpnc-script/vpnc-script'] = vpnc_data
+# The script is distributed modified: ship the change next to the original.
+members['vpnc-script/' + Path(vpnc['patch']).name] = (root / vpnc['patch']).read_bytes()
 qt_commit = '777e95ba69952f11eaec0adfb0cb987fabcdecb3'
 qt_hash = '4ae03c300a5e45ea9ff534414d1c5f9405df4da04d5df9e9b8a1cd5b83331f62'
 qt_cache = cache / qt_hash
@@ -197,7 +199,8 @@ corporate configuration, keys or profiles. Verify every member's SHA-256 against
 MANIFEST.json. Its project commit/version identifies the matching GUI release.
 ''').encode()
 source_manifest = {'schema': 1, 'version': version, 'commit': commit, 'complete': True,
-                   'components': records, 'vpnc_script': {'url': vpnc['url'], 'sha256': vpnc['sha256']},
+                   'components': records, 'vpnc_script': {'url': vpnc['url'], 'sha256': vpnc['sha256'], 'patch': vpnc['patch'],
+                                   'patched_sha256': vpnc['patched_sha256']},
                    'qt_solutions': {'commit': qt_commit, 'url': qt_url, 'sha256': qt_hash},
                    'files': [{'file': name, 'sha256': sha(value)} for name, value in sorted(members.items())]}
 members['MANIFEST.json'] = (json.dumps(source_manifest, indent=2) + '\n').encode()

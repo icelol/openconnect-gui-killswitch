@@ -18,6 +18,7 @@
  */
 
 #include "vpninfo.h"
+#include "VpnOptions.h"
 #include "VpnTunnelParameters.h"
 #include "NetworkGuard.h"
 #include "VpnCallbacks.h"
@@ -403,8 +404,11 @@ static void setup_tun_vfn(void* privdata)
     if (!vpn->ss->get_interface_name().isEmpty())
         interface_name = vpn->ss->get_interface_name().toUtf8();
 #ifdef _WIN32
-#if ! (OPENCONNECT_API_VERSION_MAJOR == 5 && OPENCONNECT_API_VERSION_MINOR == 9)
-#error "This probably has been fixed in openconnect in API version >= 5.9 and this workaround is not required anymore."
+// API 5.10 (OpenConnect after 9.21, up to b2de2e63) only adds TCP keepalive:
+// the Windows tunnel code is unchanged, so the workaround below still applies.
+// Re-check it when the library moves past 5.10.
+#if ! (OPENCONNECT_API_VERSION_MAJOR == 5 && (OPENCONNECT_API_VERSION_MINOR == 9 || OPENCONNECT_API_VERSION_MINOR == 10))
+#error "Check whether openconnect#699 is fixed in this API version before keeping the interface-name workaround."
 #endif
     else {
         //generate a "unique" interface name if no interface name was specified.
@@ -517,6 +521,61 @@ void VpnInfo::initialize(QString name, StoredServer* ss, MainWindow* m, VpnCallb
     openconnect_set_protocol(vpninfo, ss->get_protocol_name().toUtf8().data());
 
     openconnect_set_setup_tun_handler(vpninfo, setup_tun_vfn);
+}
+
+bool VpnInfo::applyOptions()
+{
+    const auto options = ss->service_options();
+    if (options.isEmpty()) return true;
+#ifdef OCGUI_HAVE_SESSION_OPTIONS
+    const auto has = [&options](const char* key) { return options.contains(QLatin1String(key)); };
+    const auto number = [&options](const char* key) { return options.value(QLatin1String(key)).toInt(); };
+    const auto flag = [&options](const char* key) { return options.value(QLatin1String(key)).toBool(); };
+    const auto text = [&options](const char* key) { return options.value(QLatin1String(key)).toString().toUtf8(); };
+    int failed = 0;
+
+    if (has("tcpKeepalive")) openconnect_set_tcp_keepalive(vpninfo, number("tcpKeepalive"));
+    if (has("forceDpd")) openconnect_set_dpd(vpninfo, number("forceDpd"));
+    if (flag("noHttpKeepalive")) openconnect_set_no_http_keepalive(vpninfo, 1);
+
+    if (has("mtu")) openconnect_set_reqmtu(vpninfo, number("mtu"));
+    if (has("baseMtu")) openconnect_set_base_mtu(vpninfo, number("baseMtu"));
+    if (flag("disableIpv6")) failed |= openconnect_disable_ipv6(vpninfo);
+    if (has("compression")) {
+        const auto mode = text("compression");
+        failed |= openconnect_set_compression_mode(vpninfo,
+            mode == "none" ? OC_COMPRESSION_MODE_NONE
+            : mode == "all" ? OC_COMPRESSION_MODE_ALL : OC_COMPRESSION_MODE_STATELESS);
+    }
+    if (flag("passTos")) openconnect_set_pass_tos(vpninfo, 1);
+    if (has("queueLen")) openconnect_set_queue_len(vpninfo, number("queueLen"));
+    if (has("dtlsLocalPort")) openconnect_set_dtls_local_port(vpninfo, number("dtlsLocalPort"));
+
+    if (has("useragent")) failed |= openconnect_set_useragent(vpninfo, text("useragent").constData());
+    if (has("versionString")) failed |= openconnect_set_version_string(vpninfo, text("versionString").constData());
+    if (has("localHostname")) failed |= openconnect_set_localname(vpninfo, text("localHostname").constData());
+    if (has("sni")) failed |= openconnect_set_sni(vpninfo, text("sni").constData());
+
+    if (flag("pfs")) openconnect_set_pfs(vpninfo, 1);
+    if (flag("allowInsecureCrypto")) failed |= openconnect_set_allow_insecure_crypto(vpninfo, 1);
+    if (has("gnutlsPriority")) failed |= openconnect_set_gnutls_priority(vpninfo, text("gnutlsPriority").constData());
+    if (has("dtlsCiphers") || has("dtls12Ciphers")) {
+        m_dtlsCiphers = text("dtlsCiphers");
+        m_dtls12Ciphers = text("dtls12Ciphers");
+        openconnect_set_dtls_ciphers(vpninfo,
+            m_dtlsCiphers.isEmpty() ? nullptr : m_dtlsCiphers.constData(),
+            m_dtls12Ciphers.isEmpty() ? nullptr : m_dtls12Ciphers.constData());
+    }
+    if (failed) {
+        last_err = QObject::tr("OpenConnect rejected one of the server settings.");
+        return false;
+    }
+    recordProgress(PRG_INFO, QObject::tr("Server settings applied: %1").arg(options.keys().join(", ")));
+    return true;
+#else
+    last_err = QObject::tr("Install a build whose OpenConnect library supports the server settings.");
+    return false;
+#endif
 }
 
 VpnInfo::~VpnInfo()
@@ -636,7 +695,11 @@ int VpnInfo::connect()
 #else
 #error Define OS string of other platforms...
 #endif
-    openconnect_set_reported_os(vpninfo, osName.toStdString().c_str());
+    const auto reportedOs = ss->option(QStringLiteral("reportedOs")).toString();
+    openconnect_set_reported_os(vpninfo,
+        (reportedOs.isEmpty() || reportedOs == QLatin1String("auto") ? osName : reportedOs).toUtf8().constData());
+
+    if (!applyOptions()) return -1;
 
     if (callbacks) callbacks->phase("login");
     ret = openconnect_obtain_cookie(vpninfo);
@@ -915,7 +978,21 @@ void VpnInfo::notifyStats(const struct oc_stats* stats, const QString& dtls)
 
 void VpnInfo::notifyConnected(QString& dns, QString& ip, QString& ip6, QString& cstp, QString& dtls)
 {
-    if (callbacks) callbacks->connected(dns, ip, ip6, cstp, dtls);
+    if (callbacks) {
+        // Only numbers leave the service; server-supplied text stays inside.
+        QJsonObject assigned;
+        const struct oc_ip_info* info = nullptr;
+        if (openconnect_get_ip_info(vpninfo, &info, nullptr, nullptr) == 0 && info) {
+            if (info->mtu > 0) assigned.insert("mtu", info->mtu);
+            int networks = 0;
+            for (auto route = info->split_includes; route && networks < 100000; route = route->next) ++networks;
+            assigned.insert("routes", networks); // 0: all traffic goes through the VPN
+        }
+        const int idle = openconnect_get_idle_timeout(vpninfo);
+        if (idle > 0) assigned.insert("idleTimeout", idle);
+        callbacks->serverSettings(assigned);
+        callbacks->connected(dns, ip, ip6, cstp, dtls);
+    }
     else m->vpn_status_changed(STATUS_CONNECTED, dns, ip, ip6, cstp, dtls);
 }
 

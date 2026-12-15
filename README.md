@@ -1,21 +1,22 @@
 # OpenConnect GUI + Kill Switch
 
-**Stable release 1.3.1 — Windows x64 and macOS Apple Silicon.**
+**Stable release 1.3.2 — Windows x64 and macOS Apple Silicon.**
 A system-wide kill switch with independent Connect/Disconnect controls.
 
 | Platform | Download | Guide |
 | --- | --- | --- |
-| Windows x64 | [Setup EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.1/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.3.1.exe) | [EN](docs/windows.md) · [RU](docs/windows.ru.md) |
-| macOS Apple Silicon, 14.4+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.1/OpenConnect-GUI-KillSwitch-arm64-v1.3.1.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.1/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.3.1.pkg) | [EN/RU](docs/macos-killswitch.md) |
+| Windows x64 | [Setup EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.2/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.3.2.exe) | [EN](docs/windows.md) · [RU](docs/windows.ru.md) |
+| macOS Apple Silicon, 14.4+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.2/OpenConnect-GUI-KillSwitch-arm64-v1.3.2.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.2/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.3.2.pkg) | [EN/RU](docs/macos-killswitch.md) |
 
-[All release files, source and SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.3.1).
+[All release files, source and SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.3.2).
 Before updating or removing on Windows, choose **Quit** in the tray menu; the window close button may only minimize it.
 
 **Service health is visible in the GUI.** Authenticated status is checked every
 two seconds; the indicator shows the runtime version and response latency.
 Service availability, firewall state, and the VPN connection phase are separate.
-The **Service diagnostics** button (shown as **«Диагностика службы»**) reads network
-policy locally without a Terminal or another administrator prompt. Errors leave
+**Help → Diagnostics** shows the connection log and reads network policy locally
+without a Terminal or another administrator prompt; "Copy everything" prepares
+both for your administrator. Errors leave
 network controls accessible. Server contact, authentication replies, and tunnel
 setup use separate 30/90/60-second deadlines; each input prompt allows 120 seconds.
 
@@ -41,7 +42,10 @@ The macOS package and PF backend are described below.
 - A privileged background service owns the VPN and firewall; the GUI runs as your user.
 - Closing the GUI or disconnecting the VPN does not disable an enabled kill switch.
 - Optional per-profile TLS 1.2 and legacy AnyConnect login compatibility.
-- Connection progress reaches **View log**; stalled pre-login attempts time out.
+- Connection progress reaches **Help → Diagnostics**; stalled pre-login attempts time out.
+- A panel on the tray / menu-bar icon: status, server, connect and the switch without opening the window.
+- Every server and application setting is explained in plain language; OpenConnect settings (TCP keepalive, MTU, dead-peer detection, compression, client identity, cipher options) are in **Server → Server settings**.
+- Interface in English and Russian, following the system language.
 - Installer includes complete removal; the DMG includes cleanup and recovery launchers.
 
 OpenConnect is an SSL VPN client. OpenVPN `.ovpn` and WireGuard profiles require
@@ -49,6 +53,21 @@ other VPN engines and are not supported by this application. Direct connections,
 username/password challenges and standard trusted TLS certificates are supported;
 custom scripts, profile proxies, client-certificate files and browser SSO are not
 implemented in the privileged-service flow.
+
+## Preconfigured servers
+
+So that nobody has to type the VPN address, put a `default-servers.json` file next
+to the installer (PKG or EXE) before installing. The installer copies it to a system
+folder, and the servers appear in the list on first start. A sample is in
+[docs/default-servers.example.json](docs/default-servers.example.json).
+
+- The file holds addresses and settings, no secrets. Every entry is checked like one
+  typed by hand; entries that do not pass are skipped.
+- A server is added once: if the user changed or removed it, it does not come back.
+  An address changed by the administrator reaches those who did not change theirs.
+- The file can also be deployed on its own, without reinstalling: macOS —
+  `/Library/Application Support/OpenConnect-GUI-KillSwitch/default-servers.json`,
+  Windows — next to `openconnect-gui.exe` in the program folder.
 
 ## Install and use
 
@@ -102,8 +121,9 @@ The DMG also contains `Clean OpenConnect.command` and
 `Recover Kill Switch.command`. Recovery removes this client's blocking rules and
 restarts its service with the switch off, preserving application profiles.
 
-The **«Снять блокировку OpenConnect»** button explicitly requests OFF, including
-after a failed enable/restore and when the switch is already unchecked. A firewall
+The **Remove the block** button appears under the switch when the switch could
+not do its job. It explicitly requests OFF, including after a failed
+enable/restore and when the switch is already unchecked. A firewall
 restore error leaves the service controls available and is shown in the GUI; it
 does not cause a restart loop that prevents OFF. Ordinary OFF removes this client's
 rules and releases its PF reference. PF may remain enabled for other applications.

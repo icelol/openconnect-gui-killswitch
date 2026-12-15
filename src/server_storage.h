@@ -21,6 +21,9 @@
 
 #include "keypair.h"
 
+#include <QJsonObject>
+#include <QVariantMap>
+
 class StoredServer {
 public:
     StoredServer();
@@ -116,6 +119,13 @@ public:
     int get_log_level();
     void set_log_level(const int log_level);
 
+    // Per-server OpenConnect settings described in VpnOptions.h.
+    QVariant option(const QString& key) const;
+    void set_option(const QString& key, const QVariant& value);
+    // Only the values that differ from "leave it to OpenConnect".
+    QJsonObject service_options() const;
+    void set_service_options(const QJsonObject& options);
+
 private:
     bool m_batch_mode;
     bool m_minimize_on_connect;
@@ -140,4 +150,5 @@ private:
     QString m_interface_name;
     QString m_vpnc_script_filename;
     int m_log_level;
+    QVariantMap m_options;
 };

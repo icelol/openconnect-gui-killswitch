@@ -49,6 +49,12 @@ Section "OpenConnect and system protection" Main
   fresh:
   SetOutPath "$INSTDIR"
   File /r "${STAGE}\*"
+  ; A list of servers placed next to the installer becomes the default list for
+  ; the users of this computer, so nobody has to type the address of the VPN.
+  ; It holds addresses, no secrets; the interface checks every entry again.
+  IfFileExists "$EXEDIR\default-servers.json" 0 no_default_servers
+  CopyFiles /SILENT "$EXEDIR\default-servers.json" "$INSTDIR\default-servers.json"
+  no_default_servers:
   ; Ownership must stay with the administrator group, including on runners or
   ; endpoints whose elevated token uses the individual account as default owner.
   nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR" /setowner "*S-1-5-32-544" /T /C'

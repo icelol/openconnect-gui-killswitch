@@ -32,6 +32,7 @@
 #include <QNetworkReply>
 #include <QProgressDialog>
 #include <QJsonObject>
+#include <QPointer>
 
 #ifndef _WIN32
 #include <cerrno>
@@ -49,6 +50,8 @@ class LogDialog;
 class QStateMachine;
 class NetworkGuard;
 class NetworkClient;
+class TrayPanel;
+class QDialog;
 
 namespace Ui {
 class MainWindow;
@@ -79,10 +82,18 @@ public:
         QString& dtls_cipher);
 
     int get_log_level();
+    // Preview mode only: puts the named view on screen with sample data and
+    // returns the widget to render ("main", "details", "connected", "blocked",
+    // "panel", "server", "preferences", "diagnostics").
+    QWidget* previewView(const QString& name);
+    // True when the application should start with only its tray icon.
+    bool startsHidden() const;
     void killSwitchError(const QString& error);
     void connectionError(const QString& error);
 
 public slots:
+    // The one way to bring the main window to the screen.
+    void showMainWindow();
     void iconActivated(QSystemTrayIcon::ActivationReason reason);
     void statsChanged(QString, QString, QString);
     void changeStatus(int);
@@ -119,7 +130,9 @@ signals:
     void cancelAuthDialogs();
 
 private slots:
-    void createLogDialog();
+    void showDiagnostics();
+    void showPreferences();
+    void toggleTrayPanel();
     void tryCheckLatestVersion();
     void checkForUpdatesDialog();
     void toggleKillSwitch(bool enabled);
@@ -131,7 +144,19 @@ private:
     void applyServiceStatus(const QJsonObject& status);
     void updateServiceIndicator();
     void refreshConnectAvailability();
-    void showServiceDiagnostics();
+    void retranslateUi();
+    // Gives the window the height its contents need at the current width.
+    void fitWindowHeight();
+    // A connection that ended by itself: tell the user and, unless switched
+    // off, connect again.
+    void connectionDropped();
+    void scheduleReconnect();
+    void notify(const QString& title, const QString& text, bool warning);
+    void cancelDialogsQuietly();
+    void updateStatusHeader();
+    void syncTrayPanel();
+    void hideToTray();
+    void applicationActivated();
     void gotLatestVersion(QNetworkReply *reply);
     void checkLatestVersion() const;
 
@@ -165,6 +190,23 @@ private:
     QStateMachine* m_appWindowStateMachine;
     QSystemTrayIcon* m_trayIcon;
     QMenu* m_trayIconMenu = nullptr;
+    TrayPanel* m_trayPanel = nullptr;
+    QTimer* m_panelTimer = nullptr;
+    QAction* m_openWindowAction = nullptr;
+    QPointer<QDialog> m_diagnostics;
+    int m_shownStatus = STATUS_DISCONNECTED;
+    // Reconnection after a drop (sleep, another network, a failure).
+    QTimer* m_reconnectTimer = nullptr;
+    bool m_autoReconnect = true;
+    bool m_wasConnected = false;       // this session reached "connected"
+    bool m_userDisconnect = false;     // the user ended or declined it
+    bool m_automaticAttempt = false;   // on_connectClicked() runs for the timer
+    bool m_recovering = false;         // between a drop and the next "connected"
+    bool m_dialogsCancelledByCode = false;
+    int m_reconnectAttempts = 0;
+    qint64 m_dropTime = 0;
+    bool m_blinkDim = false;
+    qint64 m_startedAt = 0;
     QMenu* m_trayIconMenuConnections;
     QAction* m_disconnectAction;
     QAction* m_minimizeAction;

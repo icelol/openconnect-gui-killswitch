@@ -1,5 +1,18 @@
 History of user-visible changes.
 
+## [v1.3.2](docs/releases/v1.3.2.md)
+
+- macOS: the main window no longer comes back empty and white after a long time in the background; clicking the Dock icon opens it.
+- Interface: redesigned single-card main window, a panel on the tray / menu-bar icon, English and Russian following the system language.
+- Settings: every setting has a plain-language explanation; OpenConnect settings added per server — TCP keepalive, MTU and base MTU, dead-peer detection, compression, IPv6, ToS, queue length, DTLS local port, reported OS, user agent, version, local hostname, SNI, PFS, legacy crypto, GnuTLS priority, DTLS ciphers.
+- OpenConnect library updated to the current development state (32 commits after 9.21, including TCP keepalive).
+- Troubleshooting buttons moved from the main window to Help → Diagnostics; a gear in the window's top right corner opens the application settings.
+- A connection that drops by itself is announced and restored automatically; macOS no longer keeps a stale route to the VPN server after a network change.
+- Preconfigured servers: a `default-servers.json` next to the installer.
+- Windows: the service's control pipe is limited to the service, administrators and the designated account.
+- Cancel acts at once when a server stalls the TLS handshake (it was ignored for up to 40 seconds); the handshake time limit is 20 seconds.
+- Connection details show what the server assigned: MTU, link-check interval, keepalive, idle disconnect, routed networks.
+
 ## [v1.3.1](docs/releases/v1.3.1.md)
 
 - First run: typing a gateway into Server enables Connect without a saved profile; one Enter no longer opens two setup dialogs.

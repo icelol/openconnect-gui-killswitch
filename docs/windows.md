@@ -31,7 +31,8 @@ Windows x64; Windows ARM64 and 32-bit editions are not packaged.
 
 ## OFF and recovery
 
-Use the switch or **Снять блокировку OpenConnect** in the main window. The selected
+Use the switch in the main window or in the tray panel; **Remove the block**
+appears under it if the switch could not do its job. The selected
 desktop account can request OFF without another administrator password while the
 service is available.
 

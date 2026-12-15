@@ -71,6 +71,13 @@ public:
     bool authFormSeen = false;
 
 private:
+    friend class KillSwitchUiTest;
+    // Applies the per-server settings of VpnOptions.h; false with last_err set.
+    bool applyOptions();
+    // OpenConnect keeps these pointers for the whole session.
+    QByteArray m_dtlsCiphers;
+    QByteArray m_dtls12Ciphers;
+
     void initialize(QString name, StoredServer* ss, MainWindow* m, VpnCallbacks* callbacks);
     SOCKET cmd_fd;
     QString m_lastProgressError;

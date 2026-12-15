@@ -12,8 +12,8 @@ set(${PROJECT_NAME}_SRCS
     dialog/MyCertMsgBox.cpp
     dialog/MyInputDialog.cpp
     dialog/MyMsgBox.cpp
-    dialog/editdialog.cpp
-    dialog/editdialog.ui
+    dialog/ServerSettingsDialog.cpp
+    dialog/ServerSettingsDialog.h
     dialog/NewProfileDialog.cpp
     dialog/NewProfileDialog.ui
     dialog/logdialog.cpp
@@ -41,7 +41,13 @@ set(${PROJECT_NAME}_SRCS
     NetworkClient.h
     VpnCallbacks.h
     VpnTunnelParameters.h
+    VpnOptions.h
+    DefaultServers.h
+    Lang.h
     dialog/KillSwitchToggle.h
+    dialog/Appearance.h
+    dialog/SettingRow.h
+    dialog/TrayPanel.h
     NetworkGuard.h
     MacBootGuard.h
 )

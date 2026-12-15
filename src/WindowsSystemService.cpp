@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QThread>
@@ -308,6 +309,47 @@ bool WindowsSystemService::trustedClient(qintptr descriptor)
     if (!RevertToSelf())
         TerminateProcess(GetCurrentProcess(), ERROR_ACCESS_DENIED);
     return accepted;
+}
+
+// QLocalServer can only choose between "the service account alone" and
+// "Everyone, full control". The second lets any local account open the pipe,
+// create its own instances of it and rewrite its access list. Every request is
+// still checked against the caller's token (trustedClient), but the pipe itself
+// should not be open to accounts that will be refused anyway. The descriptor of
+// a named pipe belongs to the pipe, not to one instance, so setting it once
+// right after the first instance exists covers the instances created later.
+bool WindowsSystemService::restrictControlPipe(const QString& name, QString& error)
+{
+    const auto user = allowedUser();
+    static const QRegularExpression sidText(QStringLiteral("\\AS-1-[0-9]{1,3}(-[0-9]{1,10}){1,14}\\z"));
+    if (!sidText.match(user).hasMatch()) { error = "No designated desktop account for the control pipe"; return false; }
+    // FILE_GENERIC_READ | FILE_GENERIC_WRITE: what a client asking for read and
+    // write access is checked against. No right to change the access list, to
+    // take ownership or to delete. (Generic write on a pipe includes creating
+    // instances; the interface therefore also verifies which process serves the
+    // pipe before it talks to it — trustedServer.)
+    const auto sddl = QStringLiteral("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019f;;;%1)").arg(user);
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(reinterpret_cast<LPCWSTR>(sddl.utf16()),
+            SDDL_REVISION_1, &descriptor, nullptr)) {
+        error = "Cannot build the control pipe access list"; return false;
+    }
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL list = nullptr;
+    bool applied = false;
+    if (GetSecurityDescriptorDacl(descriptor, &present, &list, &defaulted) && present && list) {
+        const auto path = QStringLiteral("\\\\.\\pipe\\") + name;
+        Handle pipe;
+        pipe.value = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), READ_CONTROL | WRITE_DAC, 0, nullptr,
+            OPEN_EXISTING, 0, nullptr);
+        if (pipe.value != INVALID_HANDLE_VALUE)
+            applied = SetSecurityInfo(pipe.value, SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, list, nullptr) == ERROR_SUCCESS;
+    }
+    LocalFree(descriptor);
+    if (!applied) error = "Cannot restrict access to the control pipe";
+    return applied;
 }
 
 bool WindowsSystemService::trustedServer(qintptr descriptor)

@@ -72,9 +72,9 @@ if floor and declared != floor:
     failures.append(f"Info.plist claims {declared}, the build floor is {floor}")
 
 # The root service runs this script for every connection: it must be the
-# pinned upstream revision and it must be present.
+# pinned upstream revision with the pinned patch, and it must be present.
 import hashlib
-pinned = json.loads((Path(__file__).resolve().parent / "macos-dependencies.json").read_text())["vpnc_script"]["sha256"]
+pinned = json.loads((Path(__file__).resolve().parent / "macos-dependencies.json").read_text())["vpnc_script"]["patched_sha256"]
 script = app / "Contents/Resources/vpnc-script"
 if not script.is_file():
     failures.append("Contents/Resources/vpnc-script is missing")

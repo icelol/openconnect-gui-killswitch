@@ -46,7 +46,8 @@ cmake --fresh -S "$project_dir" -B "$build_dir" -G Ninja \
     -DCMAKE_PREFIX_PATH="$OCGUI_DEPS_PREFIX" \
     -DOCGUI_VPNC_SCRIPT="$OCGUI_DEPS_PREFIX/etc/vpnc/vpnc-script" \
     -DCMAKE_IGNORE_PREFIX_PATH='/opt/homebrew;/usr/local;/opt/local'
-if ! grep -q '^#define OCGUI_HAVE_TLS12_API' "$build_dir/src/config.h"; then
+if ! grep -q '^#define OCGUI_HAVE_TLS12_API' "$build_dir/src/config.h" \
+    || ! grep -q '^#define OCGUI_HAVE_SESSION_OPTIONS' "$build_dir/src/config.h"; then
     printf '%s\n' 'Release requires the pinned OpenConnect compatibility API.' >&2; exit 1
 fi
 cmake --build "$build_dir" -j 6
@@ -64,8 +65,12 @@ mkdir -p "$app/Contents/Resources/licenses"
 cp -X "$project_dir/docs/third-party/pfctl-rs-MIT.txt" "$app/Contents/Resources/licenses/"
 cp -X "$project_dir/docs/third-party/openconnect-LGPL-2.1.txt" "$app/Contents/Resources/licenses/"
 cp -X "$project_dir/docs/third-party/qt-solutions-BSD-3-Clause.txt" "$app/Contents/Resources/licenses/"
+cp -X "$project_dir/patches/openconnect-9.21-upstream-b2de2e63.patch" "$app/Contents/Resources/licenses/"
 cp -X "$project_dir/patches/openconnect-9.21-tls12-policy.patch" "$app/Contents/Resources/licenses/"
+cp -X "$project_dir/patches/openconnect-9.21-session-options.patch" "$app/Contents/Resources/licenses/"
+cp -X "$project_dir/patches/openconnect-9.21-cancellable-handshake.patch" "$app/Contents/Resources/licenses/"
 cp -X "$project_dir/patches/openconnect-9.21-ucrt.patch" "$app/Contents/Resources/licenses/"
+cp -X "$project_dir/patches/vpnc-script-macos-gateway-route.patch" "$app/Contents/Resources/licenses/"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $release_version" "$app/Contents/Info.plist"
 macdeployqt "$app" -no-codesign -verbose=1 -libpath="$OCGUI_DEPS_PREFIX/lib"
 # Remove build-host search paths and provide the packaged dependency root.

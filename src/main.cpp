@@ -184,6 +184,7 @@ int main(int argc, char* argv[])
     parser.addVersionOption();
     parser.addOption({"preview", QObject::tr("Preview the interface without administrator access or network changes")});
     parser.addOption({"preview-screenshot", QObject::tr("Save a UI rendering in preview mode and exit"), "path"});
+    parser.addOption({"preview-view", QObject::tr("Which view --preview-screenshot renders"), "name", "main"});
     parser.addOption({ { "s", "server" },
         QObject::tr("auto-connect to existing profile <name>"),
         QObject::tr("name")
@@ -206,19 +207,40 @@ int main(int argc, char* argv[])
     gnutls_global_set_log_level(3);
 #endif
 
-    mainWindow.show();
+    // "Start without a window" on macOS: never show it, rather than show and hide.
+    if (!mainWindow.startsHidden() || preview)
+        mainWindow.show();
     mainWindow.setWindowTitle(APP_NAME);
     if (preview)
         mainWindow.setWindowTitle(QStringLiteral(APP_NAME) + " (preview)");
     if (!screenshotPath.isEmpty()) {
-        QTimer::singleShot(200, &mainWindow, [&mainWindow, &app, screenshotPath] {
-            app.exit(mainWindow.grab().save(screenshotPath) ? 0 : 1);
+        const auto view = parser.value("preview-view");
+        QTimer::singleShot(200, &mainWindow, [&mainWindow, &app, screenshotPath, view] {
+            // The settings window is modal: take its picture from inside its own loop.
+            if (view == QLatin1String("preferences")) {
+                QTimer::singleShot(250, &mainWindow, [&mainWindow, &app, screenshotPath] {
+                    auto settings = mainWindow.findChild<QWidget*>("preferencesDialog");
+                    const bool saved = settings && settings->grab().save(screenshotPath);
+                    if (settings) settings->close();
+                    app.exit(saved ? 0 : 1);
+                });
+                QMetaObject::invokeMethod(&mainWindow, "showPreferences", Qt::QueuedConnection);
+                return;
+            }
+            QWidget* target = mainWindow.previewView(view);
+            if (!target) { app.exit(1); return; }
+            QTimer::singleShot(250, target, [target, &app, screenshotPath] {
+                app.exit(target->grab().save(screenshotPath) ? 0 : 1);
+            });
         });
     }
 
-    QObject::connect(&app, &QtSingleApplication::messageReceived,
-        [](const QString& message) {
+    // A second launch asks the running copy to come forward. The window may be
+    // hidden rather than minimised, so it has to be shown explicitly.
+    QObject::connect(&app, &QtSingleApplication::messageReceived, &mainWindow,
+        [&mainWindow](const QString& message) {
             Logger::instance().addMessage(message);
+            mainWindow.showMainWindow();
         });
     return app.exec();
 }

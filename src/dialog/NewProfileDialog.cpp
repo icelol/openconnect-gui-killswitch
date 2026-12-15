@@ -1,4 +1,5 @@
 #include "NewProfileDialog.h"
+#include "Lang.h"
 #include "ui_NewProfileDialog.h"
 
 #include "VpnProtocolModel.h"
@@ -19,7 +20,26 @@ NewProfileDialog::NewProfileDialog(QWidget* parent)
     VpnProtocolModel* model = new VpnProtocolModel(this);
     ui->protocolComboBox->setModel(model);
 
-    ui->buttonBox->button(QDialogButtonBox::SaveAll)->setText(tr("Save && Connect"));
+    using Lang::t;
+    setWindowTitle(t("New server", "Новый сервер"));
+    ui->labelGateway->setText(t("Address", "Адрес"));
+    ui->lineEditGateway->setPlaceholderText(QStringLiteral("vpn.example.com"));
+    ui->lineEditGateway->setToolTip(t(
+        "The address of the VPN server from your administrator. A port and a group can be added like this: vpn.example.com:8443/group.",
+        "Адрес VPN-сервера, который дал администратор. Порт и группу можно указать так: vpn.example.com:8443/group."));
+    ui->labelName->setText(t("Name", "Название"));
+    ui->lineEditName->setPlaceholderText(t("How the server appears in the list", "Как сервер называется в списке"));
+    ui->lineEditName->setToolTip(t("Any name that is convenient for you.", "Любое удобное вам название."));
+    ui->checkBoxCustomize->setText(t("Own name", "Своё название"));
+    ui->protocolLabel->setText(t("VPN type", "Тип VPN"));
+    ui->protocolComboBox->setToolTip(t(
+        "The equipment your organisation uses. If you do not know, keep Cisco AnyConnect.",
+        "Какое оборудование стоит в вашей организации. Если не знаете — оставьте Cisco AnyConnect."));
+    ui->labelNote->setText(t("Everything else can be changed later in the server settings.",
+        "Всё остальное можно изменить позже в настройках сервера."));
+    ui->buttonBox->button(QDialogButtonBox::Save)->setText(t("Save", "Сохранить"));
+    ui->buttonBox->button(QDialogButtonBox::Cancel)->setText(t("Cancel", "Отмена"));
+    ui->buttonBox->button(QDialogButtonBox::SaveAll)->setText(t("Save and connect", "Сохранить и подключиться"));
     ui->buttonBox->button(QDialogButtonBox::SaveAll)->setDefault(true);
 
     ui->buttonBox->button(QDialogButtonBox::Save)->setEnabled(false);

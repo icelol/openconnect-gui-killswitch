@@ -45,6 +45,36 @@ kernel.ReadFile.argtypes = [wintypes.HANDLE,ctypes.c_void_p,wintypes.DWORD,ctype
 kernel.WriteFile.argtypes = kernel.ReadFile.argtypes
 kernel.CloseHandle.argtypes = [wintypes.HANDLE]
 
+advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+advapi.GetSecurityInfo.argtypes = [wintypes.HANDLE,ctypes.c_int,wintypes.DWORD,ctypes.c_void_p,ctypes.c_void_p,
+    ctypes.c_void_p,ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p)]
+advapi.GetSecurityInfo.restype = wintypes.DWORD
+advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD,
+    ctypes.POINTER(wintypes.LPWSTR),ctypes.c_void_p]
+
+def control_pipe_access():
+    """The access list of the control pipe in SDDL form."""
+    handle = kernel.CreateFileW(r'\\.\pipe\OpenConnectKillSwitch-control-v1',0x00020000,0,None,3,0,None)
+    assert handle != ctypes.c_void_p(-1).value, 'Cannot open the control pipe to read its access list: '+str(ctypes.get_last_error())
+    try:
+        descriptor = ctypes.c_void_p()
+        code = advapi.GetSecurityInfo(handle,6,4,None,None,None,None,ctypes.byref(descriptor)) # SE_KERNEL_OBJECT, DACL
+        assert code == 0, 'GetSecurityInfo failed: '+str(code)
+        text = wintypes.LPWSTR()
+        assert advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor,1,4,ctypes.byref(text),None)
+        return text.value
+    finally:
+        kernel.CloseHandle(handle)
+
+def assert_control_pipe_is_closed_to_others(state):
+    # Before 1.3.2 the pipe gave Everyone full control (create instances, rewrite the list).
+    assert state['service'].get('controlPipeRestricted') is True, 'Service did not restrict its control pipe: '+json.dumps(state['service'])
+    access = control_pipe_access()
+    for everyone in (';;;WD)', ';;;AN)', ';;;AU)', ';;;BU)', ';;;IU)'):
+        assert everyone not in access, 'Control pipe is open to a broad group: '+access
+    assert ';;;SY)' in access and ';;;BA)' in access, 'Control pipe lost the service or administrators: '+access
+    return access
+
 class Pipe:
     def __init__(self):
         self.handle = kernel.CreateFileW(r'\\.\pipe\OpenConnectKillSwitch-control-v1',0xc0000000,0,None,3,0x00120000,None)
@@ -115,9 +145,14 @@ try:
     run(runtime,'--service-ready') # Production client verifies SCM identity, not just a pipe name.
     pipe=Pipe();state=pipe.settled(False)
     assert state['service']['version']==report['version']
+    report['control_pipe_access']=assert_control_pipe_is_closed_to_others(state)
     report['installation_and_authenticated_status']='passed'
     pipe.request('firewall',{'enabled':'yes'},error=True)
     pipe.request('connect',{'gateway':'https://vpn.example.net','script':'untrusted.cmd'},error=True)
+    # Per-server OpenConnect settings are checked against a fixed table.
+    pipe.request('connect',{'gateway':'https://vpn.example.net','options':{'script':'untrusted.cmd'}},error=True)
+    pipe.request('connect',{'gateway':'https://vpn.example.net','options':{'mtu':'1300'}},error=True)
+    pipe.request('connect',{'gateway':'https://vpn.example.net','options':{'useragent':'x" & calc'}},error=True)
     report['invalid_ipc_requests']='rejected'
     # Run the installed GUI with only its packaged runtime, not MSYS2's PATH.
     clean={**os.environ,'PATH':str(pathlib.Path(os.environ['SystemRoot'])/'System32')}
@@ -171,7 +206,8 @@ try:
     fixture=MockAnyConnect(root/'build/windows-fixture',runtime)
     pipe.events.clear()
     pipe.request('firewall',{'enabled':True,'gateway':fixture.url});pipe.settled(True)
-    pipe.request('connect',{'gateway':fixture.url,'protocol':'anyconnect','legacyAuth':True,'tls12Only':True,'disableUdp':True})
+    pipe.request('connect',{'gateway':fixture.url,'protocol':'anyconnect','legacyAuth':True,'tls12Only':True,'disableUdp':True,
+        'options':{'tcpKeepalive':30,'mtu':1300,'compression':'none','useragent':'AnyConnect Windows 4.10','localHostname':'ci-host'}})
     deadline=time.monotonic()+45
     while True:
         state=pipe.request('status')
@@ -221,7 +257,9 @@ try:
     run(runtime,'--stop-service')
     assert not external(),'Stopping the service removed persistent blocking'
     run(runtime,'--install-service');run(runtime,'--service-ready')
-    pipe=Pipe();pipe.settled(True)
+    pipe=Pipe();restarted=pipe.settled(True)
+    # Instances the service creates later, and a restarted service, keep the narrow list.
+    assert_control_pipe_is_closed_to_others(restarted)
     report['service_restart_preserves_on']='passed'
     # An open GUI locks its EXE/DLLs. Refuse an update before stopping the
     # service, preserving the current PID, protection and installed files.

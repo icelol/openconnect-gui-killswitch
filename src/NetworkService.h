@@ -40,6 +40,7 @@ public:
     void error(const QString&) override;
     void firewallError(const QString&) override;
     void progress(int, const QString&) override;
+    void serverSettings(const QJsonObject&) override;
     void phase(const QString&) override;
 signals:
     void notification(const QJsonObject& event);
@@ -50,6 +51,8 @@ private:
     void queueCancelLocked();
     NetworkGuard* m_guard;
     QJsonObject m_profile;
+    // What the server assigned; touched only by the session thread.
+    QJsonObject m_assigned;
     mutable QMutex m_lock;
     QWaitCondition m_answerReady;
     QString m_challenge, m_answer;
@@ -105,6 +108,8 @@ private:
     // Monitor ticks (3 s each) between attempts to apply a saved ON policy.
     static constexpr int bootRestoreRetryTicks = 5;
     bool m_bootRestorePending = false;
+    // Windows: the control pipe is limited to the designated account.
+    bool m_controlPipeRestricted = false;
     int m_bootRestoreTicks = 0;
     QTimer m_monitor;
     QElapsedTimer m_uptime, m_phaseTime;

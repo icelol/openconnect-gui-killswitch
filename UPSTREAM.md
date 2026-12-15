@@ -19,6 +19,22 @@ Homebrew supplies the library packages and their source/build metadata.
 Starting with 1.1.2, libOpenConnect is built from the official
 [OpenConnect 9.21 release](https://www.infradead.org/openconnect/download/openconnect-9.21.tar.gz),
 SHA-256 `5b32369467db6e5f317aa1ed12cfcbb81ed00bdbc765450b6bfcbdc300944a58`.
+Since 1.3.2 four patches are applied on top of the release (the order is in `scripts/build-openconnect.sh`).
+`patches/openconnect-9.21-upstream-b2de2e63.patch` carries the library source changes
+from the official OpenConnect repository after 9.21 up to commit
+`b2de2e63c108390d801bbc2268bfc346d1198033` (8 December 2026): TCP keepalive and fixes for
+Pulse, PPP and vhost. Build files are untouched, so the release archive's `configure` is
+used. `patches/openconnect-9.21-session-options.patch` adds setters for the values the
+`openconnect` command assigns to the session directly: base MTU, a separate connection
+per sign-in step, DTLS local port, queue length, DTLS ciphers and the GnuTLS priority
+string.
+`patches/openconnect-9.21-cancellable-handshake.patch` moves the wait for the server's
+reply during the TLS handshake from GnuTLS into OpenConnect, so that a cancel request acts
+at once, and limits the handshake to 20 seconds.
+The vpnc-script network script is taken from a pinned revision of the official
+repository; on macOS `patches/vpnc-script-macos-gateway-route.patch` is applied to it
+(the route to the VPN server after a network change). Both the original and the
+patched file are pinned by hash.
 `patches/openconnect-9.21-tls12-policy.patch` adds two small per-session APIs for
 TLS 1.2 compatibility and disabling unsupported external-browser authentication.
 The patch follows libOpenConnect's LGPL-2.1-or-later license; the notice is included

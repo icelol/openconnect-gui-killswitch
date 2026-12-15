@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "NetworkService.h"
+#include "VpnOptions.h"
 #include "MacBootGuard.h"
 #ifdef Q_OS_WIN
 #include "WindowsSystemService.h"
@@ -184,7 +185,13 @@ void ServiceVpnSession::connected(const QString& dns, const QString& ip, const Q
 {
     m_connected = true;
     emit notification({{"event", "connected"}, {"dns", dns}, {"ip", ip}, {"ip6", ip6},
-        {"cstp", cstp}, {"dtls", dtls}});
+        {"cstp", cstp}, {"dtls", dtls}, {"server", m_assigned}});
+}
+
+void ServiceVpnSession::serverSettings(const QJsonObject& assigned)
+{
+    for (auto it = assigned.begin(); it != assigned.end(); ++it)
+        if (it.value().isDouble()) m_assigned.insert(it.key(), it.value());
 }
 
 void ServiceVpnSession::stats(const oc_stats* value, const QString& dtls)
@@ -209,6 +216,12 @@ void ServiceVpnSession::firewallError(const QString& message)
 void ServiceVpnSession::progress(int level, const QString& message)
 {
     if (level > PRG_INFO || m_cancelled) return;
+    // The library has no call for these two; it only announces them.
+    static const QRegularExpression timers(QStringLiteral("DPD (\\d{1,6}), Keepalive (\\d{1,6})"));
+    if (const auto match = timers.match(message); match.hasMatch()) {
+        m_assigned.insert("dpd", match.captured(1).toInt());
+        m_assigned.insert("keepalive", match.captured(2).toInt());
+    }
     const auto safe = safeVpnProgress(message);
     if (safe.isEmpty()) return;
     emit notification({{"event", "progress"}, {"message", safe}, {"level", level}});
@@ -237,6 +250,7 @@ void ServiceVpnSession::run()
         profile->set_legacy_auth(m_profile.value("legacyAuth").toBool());
         profile->set_reconnect_timeout(qBound(1, m_profile.value("reconnectTimeout").toInt(300), 3600));
         profile->set_dtls_reconnect_timeout(qBound(1, m_profile.value("dtlsPeriod").toInt(25), 120));
+        profile->set_service_options(m_profile.value("options").toObject());
         bool retry = false;
         // Credentials are requested over authenticated IPC and retained only in
         // this process/session. No service-side QSettings writes or shell input.
@@ -421,6 +435,14 @@ bool NetworkService::start(QString& error, const QString& recoveryError)
     }
 #endif
     if (!m_server.listen(m_socketPath)) { error = m_server.errorString(); return false; }
+#ifdef Q_OS_WIN
+    // Requests are checked against the caller's token either way, so a pipe
+    // that could not be narrowed still serves the user; the outcome is
+    // reported in the diagnostics instead of leaving the computer without VPN.
+    QString pipeError;
+    m_controlPipeRestricted = WindowsSystemService::restrictControlPipe(m_socketPath, pipeError);
+    if (!m_controlPipeRestricted) std::fprintf(stderr, "Control pipe: %s\n", qPrintable(pipeError));
+#endif
 #ifndef Q_OS_WIN
     if (::chmod(path.constData(), 0600) != 0 || ::chown(path.constData(), m_allowedUser, -1) != 0) {
         error = "Cannot protect network service socket"; m_server.close(); return false;
@@ -444,7 +466,11 @@ QJsonObject NetworkService::status() const
     vpn.insert("phaseElapsedMs", QString::number(m_phaseTime.elapsed()));
     return {{"schema", 1}, {"capabilities", QJsonObject{{"explicitOff", true}, {"diagnostics", true}, {"heartbeat", true}}},
         {"service", QJsonObject{{"version", PROJECT_VERSION}, {"pid", QString::number(QCoreApplication::applicationPid())},
-            {"uptimeMs", QString::number(m_uptime.elapsed())}}}, {"revision", QString::number(m_revision)},
+            {"uptimeMs", QString::number(m_uptime.elapsed())},
+#ifdef Q_OS_WIN
+            {"controlPipeRestricted", m_controlPipeRestricted},
+#endif
+            }}, {"revision", QString::number(m_revision)},
         {"firewall", QJsonObject{{"requested", m_desired}, {"armed", m_guard->isArmed()},
             {"verified", m_verified}, {"busy", m_busy}, {"recoveryRequired", m_recoveryRequired},
             {"tunnel", m_guard->hasTunnel()}, {"error", m_error}, {"errorAction", m_firewallErrorAction}}},
@@ -565,7 +591,7 @@ void NetworkService::dispatch(QLocalSocket* socket, const QJsonObject& request)
     if (method == "connect") {
         if (m_session || !m_pendingProfile.isEmpty()) { reply(socket, id, {}, "VPN session is already running"); return; }
         if (!supportedKeys(params, {"gateway", "protocol", "proxy", "username", "group",
-                "disableUdp", "tls12Only", "legacyAuth", "reconnectTimeout", "dtlsPeriod"})) {
+                "disableUdp", "tls12Only", "legacyAuth", "reconnectTimeout", "dtlsPeriod", "options"})) {
             reply(socket, id, {}, "Unsupported VPN parameter; scripts, files and saved credentials are not accepted"); return;
         }
         if (!validGateway(params.value("gateway").toString(), error)
@@ -573,6 +599,13 @@ void NetworkService::dispatch(QLocalSocket* socket, const QJsonObject& request)
             || (params.contains("legacyAuth") && !params.value("legacyAuth").isBool())
             || !supportedProtocol(params.value("protocol").toString("anyconnect")) || params.value("proxy").toBool()) {
             reply(socket, id, {}, error.isEmpty() ? "Select a supported OpenConnect protocol without a proxy" : error); return;
+        }
+        // Per-server OpenConnect settings: every key and value is checked against
+        // the table before a session is created with them.
+        if (params.contains("options")
+            && (!params.value("options").isObject()
+                || !VpnOptions::validate(params.value("options").toObject(), error))) {
+            reply(socket, id, {}, error.isEmpty() ? "VPN options must be an object" : error); return;
         }
         m_gateway = params.value("gateway").toString();
         m_pendingProfile = params; m_owner = socket; m_vpnState = "connecting";

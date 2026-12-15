@@ -4,7 +4,12 @@
 #include "NetworkClient.h"
 #include "dialog/mainwindow.h"
 #include "dialog/MyInputDialog.h"
-#include "dialog/editdialog.h"
+#include "dialog/ServerSettingsDialog.h"
+#include "dialog/TrayPanel.h"
+#include "VpnOptions.h"
+#include "DefaultServers.h"
+#include "Lang.h"
+#include <QSpinBox>
 #include "dialog/NewProfileDialog.h"
 #include "FileLogger.h"
 #include "server_storage.h"
@@ -16,15 +21,22 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QPromise>
 #include <QPushButton>
 #include <QSettings>
 #include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QToolButton>
+#include <QMenu>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QElapsedTimer>
 #include <QProcess>
 #include <QMessageBox>
 #include <QtConcurrent/QtConcurrentRun>
 #include <QtTest>
+#include <QWindow>
 #include <unistd.h>
 
 namespace {
@@ -78,6 +90,9 @@ private slots:
         QVERIFY(settings.fileName().startsWith(settingsDirectory.path() + '/'));
         settings.setValue("server:Example VPN/server", "https://vpn.example.test");
         settings.setValue("server:Example VPN/protocol-name", "anyconnect");
+        // The expected captions below are the Russian ones, whatever the
+        // language of the machine that runs the tests.
+        settings.setValue("Settings/language", "ru");
     }
 
     void switchCanTurnOffWhileVpnWorkerIsRunning()
@@ -300,9 +315,9 @@ private slots:
         QCOMPARE(profiles->currentText(), savedName);
         QCOMPARE(service.m_pendingProfile.value("gateway").toString(), QString("https://vpn.example.test"));
         QCOMPARE(service.m_pendingProfile.value("protocol").toString(), QString("anyconnect"));
-        QTRY_COMPARE(button->text(), QString("Cancel"));
+        QTRY_COMPARE(button->text(), QString("Отменить"));
         button->click();
-        QTRY_COMPARE(button->text(), QString("Connect"));
+        QTRY_COMPARE(button->text(), QString("Подключиться"));
         button->click();
         QTRY_VERIFY(!service.m_pendingProfile.isEmpty());
         QVERIFY(!window.findChild<NewProfileDialog*>());
@@ -348,12 +363,12 @@ private slots:
             QTRY_VERIFY(received);
         };
         for (int attempt = 0; attempt < 3; ++attempt) {
-            QTRY_COMPARE(button->text(), QString("Connect"));
+            QTRY_COMPARE(button->text(), QString("Подключиться"));
             button->click();
             fence();
             QCOMPARE(failures.count(), 0);
             QCOMPARE(service.status().value("vpn").toObject().value("state").toString(), QString("connecting"));
-            QCOMPARE(button->text(), QString("Cancel"));
+            QCOMPARE(button->text(), QString("Отменить"));
             // Enter, a tray action or an already queued second click must not
             // start another session while the first is being authenticated.
             window.on_connectClicked();
@@ -394,7 +409,7 @@ private slots:
             QVERIFY(window.findChild<QPushButton*>("connectionButton")->isEnabled());
             // The engine event is injected; no real VPN or credentials are used.
             service.sessionEvent({{"event", "connected"}, {"ip", "10.23.0.2"}});
-            QTRY_COMPARE(window.findChild<QPushButton*>("connectionButton")->text(), QString("Disconnect"));
+            QTRY_COMPARE(window.findChild<QPushButton*>("connectionButton")->text(), QString("Отключиться"));
             window.findChild<QPushButton*>("connectionButton")->click();
             QTRY_COMPARE(service.status().value("vpn").toObject().value("state").toString(), QString("disconnected"));
             QVERIFY(guard.isArmed());
@@ -434,7 +449,21 @@ private slots:
                 QJsonObject{{"gateway", "https://203.0.113.10"}, {"protocol", "unknown-protocol"}},
                 QJsonObject{{"gateway", "https://203.0.113.10"}, {"tls12Only", "not-a-boolean"}},
                 QJsonObject{{"gateway", "https://203.0.113.10"}, {"legacyAuth", "not-a-boolean"}},
-                QJsonObject{{"gateway", "https://203.0.113.10"}, {"proxy", true}}}) {
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"proxy", true}},
+                // Per-server settings: an unknown name, a wrong type, a value
+                // outside the limits and text that is not plain option text.
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", "not-an-object"}},
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", QJsonObject{{"script", "/tmp/do-not-execute"}}}},
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", QJsonObject{{"mtu", "1300"}}}},
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", QJsonObject{{"mtu", 100}}}},
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", QJsonObject{{"mtu", 1300.5}}}},
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", QJsonObject{{"tcpKeepalive", 999999}}}},
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", QJsonObject{{"pfs", 1}}}},
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", QJsonObject{{"compression", "everything"}}}},
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", QJsonObject{{"useragent", "x\" & calc"}}}},
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", QJsonObject{{"localHostname", "host;rm -rf"}}}},
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", QJsonObject{{"gnutlsPriority", "NORMAL\n$(id)"}}}},
+                QJsonObject{{"gateway", "https://203.0.113.10"}, {"options", QJsonObject{{"sni", QString(300, 'a')}}}}}) {
             rejected.clear();
             client.request("connect", params, [&](const QJsonObject&, const QString& e) { rejected = e; });
             QTRY_VERIFY(!rejected.isEmpty());
@@ -713,7 +742,7 @@ private slots:
         StoredServer independent; QVERIFY(!independent.get_tls12_only());
     }
 
-    void serviceProfileEditorCollectsNoLegacySecretsAndPreservesExistingSettings()
+    void serverSettingsCollectNoLegacySecretsAndPreserveExistingSettings()
     {
         const auto name = QString("Service editor security regression");
         const auto prefix = "server:" + name + "/";
@@ -732,31 +761,469 @@ private slots:
         for (const auto& key : settings.allKeys())
             if (key.startsWith(prefix)) original.insert(key, settings.value(key));
 
-        EditDialog dialog(name);
+        ServerSettingsDialog dialog(name);
         dialog.show();
-        QVERIFY(dialog.findChild<QLineEdit*>("tokenEdit")->text().isEmpty());
+        // The window has no control at all for what the service refuses.
         for (const auto& control : {"batchModeBox", "useProxyBox", "tokenEdit", "tokenBox",
                  "caCertEdit", "caCertButton", "userKeyEdit", "userKeyButton", "userCertEdit",
-                 "userCertButton", "interfaceNameEdit", "vpncScriptEdit", "vpncScriptButton", "loglevelBox"}) {
-            auto widget = dialog.findChild<QWidget*>(control); QVERIFY(widget);
-            QVERIFY(!widget->isEnabled());
+                 "userCertButton", "interfaceNameEdit", "vpncScriptEdit", "vpncScriptButton", "loglevelBox"})
+            QVERIFY2(!dialog.findChild<QWidget*>(control), control);
+        // Every OpenConnect setting of the table is on screen with its explanation.
+        for (const auto& option : VpnOptions::all()) {
+            auto control = dialog.findChild<QWidget*>(QStringLiteral("option_") + QLatin1String(option.key));
+            QVERIFY2(control, option.key);
+            QVERIFY2(control->accessibleDescription().contains(QString::fromUtf8(option.helpRu)), option.key);
+            QVERIFY2(control->accessibleDescription().contains(QLatin1String(option.cli)), option.key);
         }
         dialog.findChild<QLineEdit*>("usernameEdit")->setText("changed-user");
         dialog.findChild<QCheckBox*>("tls12OnlyBox")->setChecked(true);
-        // Disabled widgets cannot inject unsupported data into a service
-        // profile even if code changes their values programmatically.
-        dialog.findChild<QLineEdit*>("tokenEdit")->setText("must-not-be-saved");
-        dialog.findChild<QLineEdit*>("userKeyEdit")->setText("/test/must-not-be-imported");
-        dialog.findChild<QCheckBox*>("batchModeBox")->setChecked(false);
-        dialog.findChild<QCheckBox*>("useProxyBox")->setChecked(false);
-        QVERIFY(QMetaObject::invokeMethod(&dialog, "on_buttonBox_accepted", Qt::DirectConnection));
+        dialog.findChild<QSpinBox*>("option_tcpKeepalive")->setValue(60);
+        // Below the smallest real value: stored as that value, never as-is.
+        dialog.findChild<QSpinBox*>("option_mtu")->setValue(200);
+        dialog.findChild<QCheckBox*>("option_pfs")->setChecked(true);
+        dialog.findChild<QLineEdit*>("option_localHostname")->setText("work-laptop");
+        dialog.save();
         QCOMPARE(dialog.result(), int(QDialog::Accepted));
         settings.sync();
         for (auto value = original.cbegin(); value != original.cend(); ++value)
             QCOMPARE(settings.value(value.key()), value.value());
         QCOMPARE(settings.value(prefix + "username").toString(), QString("changed-user"));
         QVERIFY(settings.value(prefix + "tls12-only").toBool());
+        QCOMPARE(settings.value(prefix + "option-tcpKeepalive").toInt(), 60);
+        QCOMPARE(settings.value(prefix + "option-mtu").toInt(), 576);
+        QVERIFY(settings.value(prefix + "option-pfs").toBool());
+        QVERIFY(!settings.contains(prefix + "option-forceDpd")); // untouched settings are not written
+
+        // What the profile sends is exactly what the service accepts.
+        QString loadName = name;
+        StoredServer loaded; QVERIFY(loaded.load(loadName) > 0);
+        const auto options = loaded.service_options();
+        QCOMPARE(options.value("tcpKeepalive").toInt(), 60);
+        QCOMPARE(options.value("mtu").toInt(), 576);
+        QCOMPARE(options.value("pfs").toBool(), true);
+        QCOMPARE(options.value("localHostname").toString(), QString("work-laptop"));
+        QCOMPARE(options.size(), 4);
+        QString error;
+        QVERIFY2(VpnOptions::validate(options, error), qPrintable(error));
+        // A value the service would refuse cannot be stored in a profile at all.
+        loaded.set_option("useragent", "bad\"agent`id`");
+        loaded.set_option("mtu", 99999);
+        loaded.set_option("not-an-option", "x");
+        QVERIFY(!loaded.service_options().contains("useragent"));
+        QVERIFY(!loaded.service_options().contains("mtu"));
+        QCOMPARE(loaded.service_options().size(), 3);
         settings.remove("server:" + name);
+    }
+
+    void everyServerOptionIsDescribedInBothLanguagesAndHasSafeLimits()
+    {
+        QSet<QString> keys;
+        for (const auto& option : VpnOptions::all()) {
+            const auto key = QLatin1String(option.key);
+            QVERIFY2(!keys.contains(key), option.key); keys.insert(key);
+            QVERIFY2(QByteArray(option.cli).startsWith("--"), option.key);
+            for (const char* text : {option.titleEn, option.titleRu, option.helpEn, option.helpRu})
+                QVERIFY2(text && qstrlen(text) > 8, option.key);
+            QVERIFY2(VpnOptions::valid(option, QJsonValue::fromVariant(VpnOptions::defaultValue(option))), option.key);
+            if (option.kind == VpnOptions::Kind::Text) {
+                QVERIFY2(option.maxLength > 0 && option.maxLength <= 512, option.key);
+                // Nothing a shell, a path or a config file would treat specially.
+                for (const auto& hostile : {"a\nb", "a\rb", "a|b", "a`b", "$(a)", "a\"b", "a'b", "a\\b", "a<b", "a&b"})
+                    QVERIFY2(!VpnOptions::valid(option, QString::fromLatin1(hostile)), option.key);
+                // A User-Agent is an HTTP header value and legitimately holds
+                // "Mozilla/5.0 (X11; Linux)"; nothing else may carry these.
+                if (qstrcmp(option.key, "useragent") != 0)
+                    for (const auto& hostile : {"a;b", "../a"})
+                        QVERIFY2(!VpnOptions::valid(option, QString::fromLatin1(hostile)), option.key);
+            }
+            if (option.kind == VpnOptions::Kind::Int) {
+                QVERIFY2(option.min <= option.max, option.key);
+                QVERIFY2(!VpnOptions::valid(option, option.max + 1), option.key);
+                QVERIFY2(!VpnOptions::valid(option, -1), option.key);
+            }
+        }
+        QVERIFY(keys.contains("tcpKeepalive"));
+    }
+
+    // The server accepts the connection and then says nothing. GnuTLS used to
+    // wait inside the handshake for 40 seconds without looking at the command
+    // pipe, so Cancel did nothing until that time ran out.
+    void cancelEndsAnAttemptWhoseTlsHandshakeTheServerNeverAnswers()
+    {
+        QTcpServer silent;
+        QVERIFY(silent.listen(QHostAddress::LocalHost));
+        QList<QTcpSocket*> held;
+        connect(&silent, &QTcpServer::newConnection, &silent, [&] {
+            while (auto socket = silent.nextPendingConnection()) held << socket;
+        });
+        const auto url = QStringLiteral("https://127.0.0.1:%1").arg(silent.serverPort());
+        auto profile = new StoredServer;
+        profile->set_server_gateway(url);
+        profile->set_protocol_name("anyconnect");
+        VpnInfo vpn("OpenConnect UI test agent", profile, static_cast<VpnCallbacks*>(nullptr));
+        vpn.setUrl(QUrl(url));
+        auto attempt = QtConcurrent::run([&vpn] { return vpn.connect(); });
+        // If a check below fails, the session must still outlive its worker.
+        const auto finish = qScopeGuard([&attempt] { attempt.waitForFinished(); });
+        QTRY_VERIFY(!held.isEmpty());
+        QTest::qWait(1500); // well inside the handshake, nothing coming back
+        QVERIFY(!attempt.isFinished());
+        QElapsedTimer sinceCancel; sinceCancel.start();
+        const char cancel = OC_CMD_CANCEL;
+        QCOMPARE(::write(vpn.get_cmd_fd(), &cancel, 1), ssize_t(1));
+        QTRY_VERIFY_WITH_TIMEOUT(attempt.isFinished(), 5000);
+        QVERIFY2(sinceCancel.elapsed() < 2500, qPrintable(QString::number(sinceCancel.elapsed())));
+        QVERIFY(attempt.result() != 0);
+    }
+
+    void everyServerOptionIsAcceptedByTheOpenConnectLibrary()
+    {
+        const QJsonObject options{{"tcpKeepalive", 60}, {"forceDpd", 30}, {"noHttpKeepalive", true},
+            {"mtu", 1300}, {"baseMtu", 1400}, {"disableIpv6", true}, {"compression", "none"}, {"passTos", true},
+            {"queueLen", 64}, {"dtlsLocalPort", 40000}, {"reportedOs", "win"},
+            {"useragent", "AnyConnect Windows 4.10"}, {"versionString", "4.10.07061"},
+            {"localHostname", "work-laptop"}, {"sni", "vpn.example.test"}, {"pfs", true},
+            {"allowInsecureCrypto", true}, {"gnutlsPriority", "NORMAL:%COMPAT"},
+            {"dtlsCiphers", "AES256-SHA"}, {"dtls12Ciphers", "ECDHE-RSA-AES256-GCM-SHA384"}};
+        // One value for every entry of the table: a new setting cannot be
+        // added without also being exercised against the library here.
+        QCOMPARE(options.size(), VpnOptions::all().size());
+        QString error;
+        QVERIFY2(VpnOptions::validate(options, error), qPrintable(error));
+        auto profile = new StoredServer;
+        profile->set_server_gateway("https://vpn.example.test");
+        profile->set_protocol_name("anyconnect");
+        profile->set_service_options(options);
+        QCOMPARE(profile->service_options(), options);
+        VpnInfo vpn("OpenConnect UI test agent", profile, static_cast<MainWindow*>(nullptr));
+        QVERIFY2(vpn.applyOptions(), qPrintable(vpn.last_err));
+    }
+
+    // The empty white window: the main window was minimised and, a moment
+    // later, hidden; when the system put it back on screen the application
+    // still treated it as hidden and painted nothing.
+    void hiddenWindowIsNeverLeftMinimisedAndComesBackPainted()
+    {
+        MainWindow window(nullptr, true);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QVERIFY(window.m_trayPanel);
+
+        window.hideToTray();
+        QVERIFY(!window.isVisible());
+        QVERIFY(!window.isMinimized());
+        QVERIFY(!(window.windowState() & Qt::WindowMinimized));
+
+        window.showMainWindow();
+        QVERIFY(window.isVisible());
+        QVERIFY(!window.isMinimized());
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QVERIFY(!window.grab().toImage().isNull());
+
+        // A window that is both minimised and hidden — the state the old code
+        // produced on every close — still comes back whole and is drawn.
+        window.showMinimized();
+        QTest::qWait(20); // the old code hid it 10 ms into the minimise animation
+        window.hide();
+        QTest::qWait(700);
+        window.showMainWindow();
+        QVERIFY(window.isVisible());
+        QTRY_VERIFY(!(window.windowState() & Qt::WindowMinimized));
+        QTRY_VERIFY(window.windowHandle() && window.windowHandle()->isExposed());
+        QVERIFY(!window.testAttribute(Qt::WA_WState_Hidden));
+
+        // The close button hides the window; quitting the application (which
+        // closes its windows from code) must not be refused by it.
+        if (window.m_trayIcon && window.m_trayIcon->isVisible()) {
+            QCloseEvent byUser;
+            QSpontaneKeyEvent::setSpontaneous(&byUser); // as the window system sends it
+            qApp->notify(&window, &byUser);
+            QVERIFY(!byUser.isAccepted());
+            QVERIFY(!window.isVisible());
+            QVERIFY(!(window.windowState() & Qt::WindowMinimized));
+            window.showMainWindow();
+            QCloseEvent byQuit;
+            QApplication::sendEvent(&window, &byQuit);
+            QVERIFY(byQuit.isAccepted());
+            window.showMainWindow();
+        }
+
+        // A second launch of the application asks the running one to come forward.
+        window.hide();
+        QVERIFY(QMetaObject::invokeMethod(&window, "showMainWindow", Qt::DirectConnection));
+        QVERIFY(window.isVisible());
+#ifdef Q_OS_MACOS
+        // Clicking the Dock icon while no window is on screen.
+        window.hide();
+        window.m_startedAt = 0;
+        window.applicationActivated();
+        if (QGuiApplication::applicationState() == Qt::ApplicationActive)
+            QVERIFY(window.isVisible());
+        // ...but not right after launch, or "start without a window" would never work.
+        window.hide();
+        window.m_startedAt = QDateTime::currentMSecsSinceEpoch();
+        window.applicationActivated();
+        QVERIFY(!window.isVisible());
+#endif
+    }
+
+    void trayPanelShowsAndDrivesTheSameStateAsTheMainWindow()
+    {
+        QTemporaryDir directory;
+        Firewall pf;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json"));
+        guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, getuid(), socket, "https://203.0.113.10");
+        QString error;
+        QVERIFY(service.start(error));
+        auto client = new NetworkClient(nullptr, socket, getuid());
+        MainWindow window(nullptr, true, {}, nullptr, client);
+        window.show();
+        QTRY_VERIFY(client->available());
+        auto panel = window.m_trayPanel; QVERIFY(panel);
+        auto toggle = window.findChild<QCheckBox*>("killSwitchCheckBox");
+        auto button = window.findChild<QPushButton*>("connectionButton");
+        QTRY_VERIFY(window.findChild<QLabel*>("killSwitchStatusLabel")->text().startsWith("Выключено"));
+        window.findChild<QComboBox*>("serverList")->setCurrentText("https://203.0.113.10");
+
+        window.syncTrayPanel();
+        QCOMPARE(panel->action->text(), button->text());
+        QCOMPARE(panel->action->isEnabled(), button->isEnabled());
+        QCOMPARE(panel->title->text(), QString("Не подключено"));
+        QCOMPARE(panel->killSwitch->isChecked(), toggle->isChecked());
+        QVERIFY(!panel->killSwitch->isChecked());
+
+        // The switch in the panel is the switch of the main window.
+        panel->killSwitch->click();
+        QTRY_VERIFY(guard.isArmed());
+        QTRY_VERIFY(toggle->isChecked());
+        window.syncTrayPanel();
+        QVERIFY(panel->killSwitch->isChecked());
+        QTRY_COMPARE(window.findChild<QLabel*>("statusTitleLabel")->text(), QString("Интернет заблокирован"));
+        window.syncTrayPanel();
+        QCOMPARE(panel->title->text(), QString("Интернет заблокирован"));
+
+        panel->killSwitch->click();
+        QTRY_VERIFY(!guard.isArmed());
+        QTRY_VERIFY(!toggle->isChecked());
+        window.syncTrayPanel();
+        QVERIFY(!panel->killSwitch->isChecked());
+        QVERIFY(pf.installed.isEmpty());
+
+        // The panel has nothing that belongs to troubleshooting.
+        for (auto child : panel->findChildren<QPushButton*>())
+            QVERIFY2(QStringList({"panelAction", "panelOpenWindow", "panelQuit"}).contains(child->objectName()),
+                qPrintable(child->objectName()));
+    }
+
+    void connectionDetailsShowWhatTheServerAssignedAndTheGearOpensSettings()
+    {
+        QTemporaryDir directory;
+        Firewall pf;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json"));
+        guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, getuid(), socket, "https://203.0.113.10");
+        QString error;
+        QVERIFY(service.start(error));
+        auto client = new NetworkClient(nullptr, socket, getuid());
+        MainWindow window(nullptr, false, {}, nullptr, client);
+        window.show();
+        QTRY_VERIFY(client->available());
+        auto assigned = window.findChild<QLabel*>("assignedLabel"); QVERIFY(assigned);
+        QVERIFY(assigned->text().isEmpty());
+        service.m_vpnState = "connected";
+        service.m_vpnDetails = {{"ip", "10.20.4.17"}, {"server", QJsonObject{{"mtu", 1406}, {"dpd", 60},
+            {"keepalive", 300}, {"idleTimeout", 1800}, {"routes", 0}}}};
+        service.broadcast();
+        QTRY_VERIFY(assigned->text().contains("MTU 1406"));
+        QVERIFY(assigned->text().contains("каждые 60 с"));
+        QVERIFY(assigned->text().contains("keepalive 300 с"));
+        QVERIFY(assigned->text().contains("30 мин"));
+        QVERIFY(assigned->text().contains("весь трафик через VPN"));
+        service.m_vpnState = "disconnected"; service.m_vpnDetails = {}; service.broadcast();
+        QTRY_VERIFY(assigned->text().isEmpty());
+
+        // The gear in the corner opens the application settings.
+        auto gear = window.findChild<QToolButton*>("settingsButton"); QVERIFY(gear);
+        QVERIFY(!gear->menu());
+        QVERIFY(!gear->icon().isNull());
+        bool opened = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto settings = window.findChild<QDialog*>("preferencesDialog");
+            opened = settings && settings->isVisible()
+                && settings->findChild<QPushButton*>("link_actionDiagnostics")
+                && settings->findChild<QPushButton*>("link_actionAbout");
+            if (settings) settings->reject();
+        });
+        gear->click();
+        QVERIFY(opened);
+    }
+
+    void aDroppedConnectionIsAnnouncedAndRestoredButAUserDisconnectIsNot()
+    {
+        QTemporaryDir directory;
+        Firewall pf;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json"));
+        guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, getuid(), socket, "https://203.0.113.10");
+        QString error;
+        QVERIFY(service.start(error));
+        auto client = new NetworkClient(nullptr, socket, getuid());
+        MainWindow window(nullptr, false, {}, nullptr, client);
+        window.show();
+        QTRY_VERIFY(client->available());
+        auto timer = window.findChild<QTimer*>("vpnReconnectTimer"); QVERIFY(timer);
+        const auto setState = [&](const char* state) {
+            service.m_vpnState = state; service.m_vpnDetails = {}; service.broadcast();
+        };
+        QVERIFY(window.m_autoReconnect);
+
+        // Up, then gone without anyone asking: announced, and a retry is scheduled.
+        setState("connected");
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_CONNECTED));
+        QVERIFY(window.m_wasConnected);
+        setState("disconnected");
+        QTRY_VERIFY(window.m_recovering);
+        QTRY_VERIFY(timer->isActive());
+        QCOMPARE(timer->interval(), 2000);
+        QVERIFY(window.findChild<QLabel*>("vpnPhaseLabel")->text().contains("Повтор"));
+        // A retry that fails again backs off instead of hammering the server.
+        timer->stop();
+        window.m_reconnectAttempts = 3;
+        window.connectionDropped();
+        QCOMPARE(timer->interval(), 30000);
+        window.connectionDropped();
+        QCOMPARE(timer->interval(), 60000);
+        // Coming back ends the recovery.
+        setState("connected");
+        QTRY_VERIFY(!window.m_recovering);
+        QVERIFY(!timer->isActive());
+        QCOMPARE(window.m_reconnectAttempts, 0);
+
+        // The user's own disconnect is final.
+        window.on_disconnectClicked();
+        QVERIFY(window.m_userDisconnect);
+        setState("disconnected");
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_DISCONNECTED));
+        QTest::qWait(50);
+        QVERIFY(!window.m_recovering);
+        QVERIFY(!timer->isActive());
+
+        // Switched off in the settings: announced, not retried.
+        window.m_userDisconnect = false;
+        window.m_autoReconnect = false;
+        setState("connected");
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_CONNECTED));
+        setState("disconnected");
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_DISCONNECTED));
+        QTest::qWait(50);
+        QVERIFY(!window.m_recovering);
+        QVERIFY(!timer->isActive());
+
+        // Recovery gives up after half an hour rather than retrying for ever.
+        window.m_autoReconnect = true;
+        window.m_recovering = true;
+        window.m_dropTime = QDateTime::currentMSecsSinceEpoch() - 31 * 60 * 1000;
+        window.scheduleReconnect();
+        QVERIFY(!window.m_recovering);
+        QVERIFY(!timer->isActive());
+    }
+
+    void serversPreparedByTheAdministratorAreAddedOnceAndCheckedLikeTypedOnes()
+    {
+        QTemporaryDir directory;
+        const auto path = directory.filePath("default-servers.json");
+        const auto write = [&](const QByteArray& json) {
+            QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate)); file.write(json);
+        };
+        write(QByteArray(
+            "{'selected': 'Office MSK', 'servers': ["
+            "{'name': 'Office MSK', 'gateway': 'vpn.example.test', 'tls12Only': true,"
+            "'options': {'tcpKeepalive': 60, 'mtu': 99999, 'script': '/tmp/x'}},"
+            "{'name': 'Office SPB', 'gateway': 'https://spb.example.test:8443/staff', 'protocol': 'anyconnect'},"
+            "{'name': 'With password', 'gateway': 'https://user:secret@vpn.example.test'},"
+            "{'name': 'Plain http', 'gateway': 'http://vpn.example.test'},"
+            "{'name': 'bad/name', 'gateway': 'vpn.example.test'},"
+            "{'name': '', 'gateway': 'vpn.example.test'},"
+            "{'name': 'Not an address', 'gateway': 'https://'}"
+            "]}").replace('\'', '"'));
+        OcSettings settings;
+        int added = 0;
+        QCOMPARE(DefaultServers::import(path, &added), QString("Office MSK"));
+        QCOMPARE(added, 2);
+        QCOMPARE(settings.value("server:Office MSK/server").toString(), QString("https://vpn.example.test"));
+        QVERIFY(settings.value("server:Office MSK/tls12-only").toBool());
+        QCOMPARE(settings.value("server:Office MSK/option-tcpKeepalive").toInt(), 60);
+        QVERIFY(!settings.contains("server:Office MSK/option-mtu"));      // out of range
+        QVERIFY(!settings.contains("server:Office MSK/option-script"));   // not a setting
+        QCOMPARE(settings.value("server:Office SPB/server").toString(), QString("https://spb.example.test:8443/staff"));
+        for (const auto& refused : {"With password", "Plain http", "bad/name", "Not an address"})
+            QVERIFY2(!settings.contains(QString("server:%1/server").arg(refused)), refused);
+
+        // The user removes one server and edits the other: neither comes back.
+        settings.remove("server:Office SPB");
+        settings.setValue("server:Office MSK/server", "https://changed.example.test");
+        QCOMPARE(DefaultServers::import(path, &added), QString());
+        QCOMPARE(added, 0);
+        QVERIFY(!settings.contains("server:Office SPB/server"));
+        QCOMPARE(settings.value("server:Office MSK/server").toString(), QString("https://changed.example.test"));
+
+        // The administrator moves a server: only an untouched copy follows.
+        settings.setValue("server:Office MSK/server", "https://vpn.example.test");
+        write(QByteArray(
+            "{'servers': [{'name': 'Office MSK', 'gateway': 'new.example.test'}]}").replace('\'', '"'));
+        DefaultServers::import(path, &added);
+        QCOMPARE(added, 0);
+        QCOMPARE(settings.value("server:Office MSK/server").toString(), QString("https://new.example.test"));
+
+        // Not JSON, too large, missing: nothing happens.
+        write("not json");
+        QCOMPARE(DefaultServers::import(path, &added), QString());
+        write(QByteArray(70 * 1024, ' '));
+        QCOMPARE(DefaultServers::import(path, &added), QString());
+        QCOMPARE(DefaultServers::import(directory.filePath("absent.json"), &added), QString());
+        settings.remove("server:Office MSK"); settings.remove("Provisioned");
+    }
+
+    void mainWindowHasNoTroubleshootingButtonsAndChangesLanguage()
+    {
+        MainWindow window(nullptr, false);
+        window.show();
+        for (const auto& name : {"viewLogButton", "serviceDiagnosticsButton"})
+            QVERIFY2(!window.findChild<QWidget*>(name), name);
+        // The explicit "remove the block" button appears only when the switch failed.
+        QVERIFY(window.findChild<QPushButton*>("killSwitchOffButton")->isHidden());
+        auto button = window.findChild<QPushButton*>("connectionButton");
+        QCOMPARE(button->text(), QString("Подключиться"));
+        Lang::setChoice("en");
+        window.retranslateUi();
+        QCOMPARE(button->text(), QString("Connect"));
+        QCOMPARE(window.findChild<QLabel*>("statusTitleLabel")->text(), QString("Not connected"));
+        QCOMPARE(window.findChild<QLabel*>("killSwitchTitleLabel")->text(), QString("Block the internet without VPN"));
+        Lang::setChoice("ru");
+        window.retranslateUi();
+        QCOMPARE(button->text(), QString("Подключиться"));
+
+        // macOS recognises "Quit", "About" and "Settings" menu items by their
+        // English captions unless the role is stated. Without it Cmd+Q would
+        // close the window to the tray instead of quitting, and "Server
+        // settings…" would be moved to the application menu.
+        QCOMPARE(window.findChild<QAction*>("actionQuit")->menuRole(), QAction::QuitRole);
+        QCOMPARE(window.findChild<QAction*>("actionAbout")->menuRole(), QAction::AboutRole);
+        QCOMPARE(window.findChild<QAction*>("actionPreferences")->menuRole(), QAction::PreferencesRole);
+        for (const auto& name : {"actionNewProfile", "actionNewProfileAdvanced", "actionEditSelectedProfile",
+                 "actionRemoveSelectedProfile", "actionDiagnostics", "actionCheckForUpdates", "actionLicense"})
+            QVERIFY2(window.findChild<QAction*>(name)->menuRole() == QAction::NoRole, name);
+
+        window.showDiagnostics();
+        auto diagnostics = window.findChild<QDialog*>("diagnosticsDialog");
+        QVERIFY(diagnostics && diagnostics->isVisible());
+        QVERIFY(diagnostics->findChild<QPlainTextEdit*>("serviceDiagnosticsText"));
+        QVERIFY(diagnostics->findChild<QCheckBox*>("detailedLogBox"));
+        diagnostics->close();
     }
 
     void serviceProgressOmitsAuthenticationSecretsAndReachesGuiLog()
@@ -1072,7 +1539,7 @@ private slots:
         QTRY_VERIFY(client->available());
         auto button = window.findChild<QPushButton*>("connectionButton");
         service->sessionEvent({{"event", "connected"}, {"ip", "10.23.0.2"}});
-        QTRY_COMPARE(button->text(), QString("Disconnect"));
+        QTRY_COMPARE(button->text(), QString("Отключиться"));
         QCOMPARE(window.m_remoteVpnState, int(STATUS_CONNECTED));
         // A question from the service must not outlive the service.
         service->sessionEvent({{"event", "auth"}, {"challenge", "c1"}, {"title", "VPN"}, {"label", "Password"}, {"secret", true}});
@@ -1080,7 +1547,7 @@ private slots:
         service->sessionEvent({{"event", "auth"}, {"challenge", "c1"}, {"title", "VPN"}, {"label", "Password"}, {"secret", true}});
         QTRY_VERIFY(window.findChild<QInputDialog*>());
         service.reset(); // the service process is gone, and the tunnel with it
-        QTRY_COMPARE(button->text(), QString("Connect"));
+        QTRY_COMPARE(button->text(), QString("Подключиться"));
         QCOMPARE(window.m_remoteVpnState, int(STATUS_DISCONNECTED));
         QVERIFY(window.findChild<QLabel*>("vpnPhaseLabel")->text().contains("неизвестно"));
         QTRY_VERIFY(!window.findChild<QInputDialog*>());

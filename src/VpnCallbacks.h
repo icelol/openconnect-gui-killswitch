@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <QJsonObject>
 #include <QStringList>
 struct oc_stats;
 
@@ -16,4 +17,7 @@ public:
     virtual void firewallError(const QString& message) = 0;
     virtual void progress(int, const QString&) { }
     virtual void phase(const QString&) { }
+    // Numbers the server assigned to this session (MTU, idle timeout, number
+    // of routed networks), reported once, just before connected().
+    virtual void serverSettings(const QJsonObject&) { }
 };

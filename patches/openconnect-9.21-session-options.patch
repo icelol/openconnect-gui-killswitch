@@ -1,0 +1,84 @@
+--- a/openconnect.h
++++ b/openconnect.h
+@@ -685,6 +685,13 @@
+ /* OCGUI extension: TLS 1.2 compatibility without changing trust or ciphers. */
+ int openconnect_set_tls12_only(struct openconnect_info *vpninfo, unsigned val);
+ void openconnect_set_password_auth_only(struct openconnect_info *vpninfo, unsigned val);
++void openconnect_set_base_mtu(struct openconnect_info *vpninfo, int mtu);
++void openconnect_set_no_http_keepalive(struct openconnect_info *vpninfo, unsigned val);
++void openconnect_set_dtls_local_port(struct openconnect_info *vpninfo, int port);
++void openconnect_set_queue_len(struct openconnect_info *vpninfo, int len);
++void openconnect_set_dtls_ciphers(struct openconnect_info *vpninfo,
++				  const char *dtls, const char *dtls12);
++int openconnect_set_gnutls_priority(struct openconnect_info *vpninfo, const char *prio);
+ int openconnect_set_allow_insecure_crypto(struct openconnect_info *vpninfo, unsigned val);
+ 
+ /* If this is set, then openconnect_obtain_cookie() will abort and return
+--- a/library.c
++++ b/library.c
+@@ -1304,8 +1304,50 @@
+ int openconnect_set_key_password(struct openconnect_info *vpninfo, const char *pass)
+ {
+ 	STRDUP(vpninfo->certinfo[0].password, pass);
++
++	return 0;
++}
++
++/* Settings the command-line client assigns to the session directly. A library
++ * user has no access to struct openconnect_info, so each gets a setter that
++ * applies the same limits as main.c. */
++void openconnect_set_base_mtu(struct openconnect_info *vpninfo, int mtu)
++{
++	vpninfo->basemtu = (mtu > 0 && mtu < 576) ? 576 : mtu;
++}
++
++void openconnect_set_no_http_keepalive(struct openconnect_info *vpninfo, unsigned val)
++{
++	vpninfo->no_http_keepalive = !!val;
++}
++
++void openconnect_set_dtls_local_port(struct openconnect_info *vpninfo, int port)
++{
++	vpninfo->dtls_local_port = port;
++}
++
++void openconnect_set_queue_len(struct openconnect_info *vpninfo, int len)
++{
++	vpninfo->max_qlen = len > 0 ? len : 1;
++}
++
++/* The session keeps both pointers and never frees them, exactly as with the
++ * command-line arguments: the caller owns the strings for the session's life. */
++void openconnect_set_dtls_ciphers(struct openconnect_info *vpninfo,
++				  const char *dtls, const char *dtls12)
++{
++	vpninfo->dtls_ciphers = (char *)dtls;
++	vpninfo->dtls12_ciphers = (char *)dtls12;
++}
+ 
++int openconnect_set_gnutls_priority(struct openconnect_info *vpninfo, const char *prio)
++{
++#ifdef OPENCONNECT_GNUTLS
++	STRDUP(vpninfo->ciphersuite_config, prio);
+ 	return 0;
++#else
++	return prio ? -EOPNOTSUPP : 0;
++#endif
+ }
+ 
+ void openconnect_set_password_auth_only(struct openconnect_info *vpninfo, unsigned val)
+--- a/libopenconnect.map.in
++++ b/libopenconnect.map.in
+@@ -41,6 +41,12 @@
+ 	openconnect_set_pfs;
+ 	openconnect_set_tls12_only;
+ 	openconnect_set_password_auth_only;
++	openconnect_set_base_mtu;
++	openconnect_set_no_http_keepalive;
++	openconnect_set_dtls_local_port;
++	openconnect_set_queue_len;
++	openconnect_set_dtls_ciphers;
++	openconnect_set_gnutls_priority;
+ 	openconnect_set_protect_socket_handler;
+ 	openconnect_set_proxy_auth;
+ 	openconnect_set_reported_os;

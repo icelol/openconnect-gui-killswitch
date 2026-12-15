@@ -1,0 +1,73 @@
+--- a/gnutls.c
++++ b/gnutls.c
+@@ -18,6 +18,9 @@
+ #include <config.h>
+ 
+ #include "openconnect-internal.h"
++
++/* OCGUI: how long a server may take over the TLS handshake. */
++#define OCGUI_TLS_HANDSHAKE_TIMEOUT 20
+ 
+ #include "gnutls.h"
+ 
+@@ -2469,8 +2472,13 @@
+ 		     vpninfo->hostname);
+ 
+ #ifdef GNUTLS_DEFAULT_HANDSHAKE_TIMEOUT
++	/* OCGUI: with a handshake timeout GnuTLS itself waits for the server
++	 * inside gnutls_handshake(), for up to 40 seconds, and never returns to
++	 * the loop in cstp_handshake() that watches the command pipe: a cancel
++	 * request was ignored until the timeout ran out. Let GnuTLS return at
++	 * once instead; cstp_handshake() waits, with its own time limit. */
+ 	gnutls_handshake_set_timeout(vpninfo->https_sess,
+-				     GNUTLS_DEFAULT_HANDSHAKE_TIMEOUT);
++				     GNUTLS_INDEFINITE_TIMEOUT);
+ #endif
+ #ifdef HAVE_HPKE_SUPPORT
+ 	/*
+@@ -2499,12 +2507,17 @@
+ 	int err;
+ 	int ssl_sock = -1;
+ 
++	/* OCGUI: the time limit GnuTLS no longer enforces (see openconnect_open_https). */
++	time_t deadline = time(NULL) + OCGUI_TLS_HANDSHAKE_TIMEOUT;
++
+ 	ssl_sock = (intptr_t)gnutls_transport_get_ptr(vpninfo->https_sess);
+ 
+ 	while ((err = gnutls_handshake(vpninfo->https_sess))) {
+ 		if (err == GNUTLS_E_AGAIN || err == GNUTLS_E_INTERRUPTED) {
+ 			fd_set rd_set, wr_set;
+ 			int maxfd = ssl_sock;
++			struct timeval tv = { 1, 0 };
++			int ready;
+ 
+ 			FD_ZERO(&rd_set);
+ 			FD_ZERO(&wr_set);
+@@ -2515,10 +2528,26 @@
+ 				FD_SET(ssl_sock, &rd_set);
+ 
+ 			cmd_fd_set(vpninfo, &rd_set, &maxfd);
+-			while (select(maxfd + 1, &rd_set, &wr_set, NULL, NULL) < 0) {
++			/* Wake at least once a second so that neither a cancel request
++			 * nor the time limit depends on the server sending anything. */
++			ready = select(maxfd + 1, &rd_set, &wr_set, NULL, &tv);
++			if (ready < 0) {
+ 				if (errno != EINTR) {
+ 					vpn_perror(vpninfo, _("Failed select() for TLS"));
+ 					return -EIO;
++				}
++				continue;
++			}
++			if (ready == 0) {
++				FD_ZERO(&rd_set);
++				if (time(NULL) >= deadline) {
++					vpn_progress(vpninfo, PRG_ERR,
++						     _("SSL connection failure: %s\n"),
++						     "the server did not answer the TLS handshake in time");
++					gnutls_deinit(vpninfo->https_sess);
++					vpninfo->https_sess = NULL;
++					closesocket(ssl_sock);
++					return -ETIMEDOUT;
+ 				}
+ 			}
+ 			if (is_cancel_pending(vpninfo, &rd_set)) {

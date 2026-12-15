@@ -323,6 +323,12 @@ def main():
     script = PREFIX / 'etc/vpnc/vpnc-script'
     script.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(fetch(MANIFEST['vpnc_script']), script)
+    # One reviewed change on top of upstream; the result is pinned as well, so
+    # neither the download nor the patch tool can alter what root will run.
+    subprocess.run(['/usr/bin/patch', '-s', '-p1', '--no-backup-if-mismatch', str(script),
+                    str(ROOT / MANIFEST['vpnc_script']['patch'])], check=True, cwd=script.parent)
+    assert hashlib.sha256(script.read_bytes()).hexdigest() == MANIFEST['vpnc_script']['patched_sha256'], \
+        'Patched vpnc-script SHA-256 mismatch'
     script.chmod(0o755)
     for component in MANIFEST['components']:
         name = component['name']

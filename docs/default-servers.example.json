@@ -1,0 +1,18 @@
+{
+  "selected": "Office",
+  "servers": [
+    {
+      "name": "Office",
+      "gateway": "vpn.example.com",
+      "protocol": "anyconnect",
+      "tls12Only": false,
+      "options": {
+        "tcpKeepalive": 60
+      }
+    },
+    {
+      "name": "Office (reserve)",
+      "gateway": "vpn2.example.com:8443/staff"
+    }
+  ]
+}

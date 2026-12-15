@@ -1,0 +1,55 @@
+--- a/vpnc-script
++++ b/vpnc-script
+@@ -436,6 +436,15 @@
+ 		# - remove lines for link-local routes (https://superuser.com/a/1067742)
+ 		# - remove lines containing $TUNDEV (we don't want loopback)
+ 		netstat -r -n | awk '/:/ { next; } /link#/ { next; } /^(default|0\.0\.0\.0([[:space:]]|\/0))/ { print $2; exit; } /[[:space:]]'"$TUNDEV"'([[:space:]]|$)/ { next; }'
++	}
++
++	# OCGUI (macOS): the router of the physical network, never the tunnel.
++	# With the default route through the VPN, get_default_gw returns the
++	# tunnel's own address; the interface-scoped default of the physical
++	# interface is still listed and names the real router.
++	ocgui_physical_gw() {
++		netstat -r -n -f inet 2>/dev/null | awk -v tun="$TUNDEV" '
++			$1 == "default" && $4 != tun && $4 !~ /^utun/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $2; exit; }'
+ 	}
+ 
+ 	set_vpngateway_route() {
+@@ -444,14 +453,34 @@
+ 		# route and use its gateway.
+ 		case "$VPNGATEWAY" in
+ 		*:*)	route add $route_syntax_inet6_host "$VPNGATEWAY" $route_syntax_gw "`get_ipv6_default_gw`";;
+-		*)	route add -host "$VPNGATEWAY" $route_syntax_gw "`get_default_gw`";;
++		*)	if [ "$OS" = "Darwin" ]; then
++				# OCGUI: a host route left from an earlier network made "add"
++				# fail with "File exists" and kept pointing at a router that
++				# was gone, so the VPN server became unreachable after moving
++				# to another network. Replace it, but only when the physical
++				# router is known; otherwise leave what is there.
++				OCGUI_GW="`ocgui_physical_gw`"
++				if [ -n "$OCGUI_GW" ]; then
++					route -n delete -host "$VPNGATEWAY" >/dev/null 2>&1
++					route -n add -host "$VPNGATEWAY" "$OCGUI_GW"
++				fi
++			else
++				route add -host "$VPNGATEWAY" $route_syntax_gw "`get_default_gw`"
++			fi;;
+ 		esac
+ 	}
+ 
+ 	del_vpngateway_route() {
+ 		case "$VPNGATEWAY" in
+ 		*:*)	route $route_syntax_del $route_syntax_inet6_host "$VPNGATEWAY" $route_syntax_gw "`get_ipv6_default_gw`";;
+-		*)	route $route_syntax_del -host "$VPNGATEWAY" $route_syntax_gw "`get_default_gw`";;
++		*)	if [ "$OS" = "Darwin" ]; then
++				# OCGUI: removing "the route through the current router" misses
++				# the route once the network has changed. Remove the host
++				# route whatever it points at.
++				route -n delete -host "$VPNGATEWAY" >/dev/null 2>&1
++			else
++				route $route_syntax_del -host "$VPNGATEWAY" $route_syntax_gw "`get_default_gw`"
++			fi;;
+ 		esac
+ 	}
+ 

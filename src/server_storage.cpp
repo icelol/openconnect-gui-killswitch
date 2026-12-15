@@ -20,6 +20,7 @@
 #include "server_storage.h"
 #include "cryptdata.h"
 #include "common.h"
+#include "VpnOptions.h"
 #include <OcSettings.h>
 #include <cstdio>
 
@@ -194,8 +195,9 @@ int StoredServer::load(QString& name)
 
     bool ret = false;
 
+    // Not a secret, and used to pre-select the group at sign-in.
+    this->m_groupname = settings.value("groupname").toString();
     if (this->m_batch_mode == true) {
-        this->m_groupname = settings.value("groupname").toString();
         ret = CryptData::decode(this->m_server_gateway,
             settings.value("password").toByteArray(),
             this->m_password);
@@ -261,6 +263,12 @@ int StoredServer::load(QString& name)
 
     m_log_level = settings.value("log-level", -1).toInt();
 
+    m_options.clear();
+    for (const auto& option : VpnOptions::all()) {
+        const auto stored = settings.value(QStringLiteral("option-") + QLatin1String(option.key));
+        if (stored.isValid()) set_option(QLatin1String(option.key), stored);
+    }
+
     settings.endGroup();
     return rval;
 }
@@ -286,6 +294,15 @@ int StoredServer::save(bool serviceProfile)
         settings.setValue("password",
             CryptData::encode(this->m_server_gateway, this->m_password));
         settings.setValue("groupname", this->m_groupname);
+    }
+    // The group is not a secret: the service profile keeps it so the sign-in
+    // form can pre-select it. A saved password is never written here.
+    if (serviceProfile) {
+        if (m_groupname.isEmpty()) {
+            if (!settings.value("batch", false).toBool()) settings.remove("groupname");
+        } else {
+            settings.setValue("groupname", m_groupname);
+        }
     }
 
     if (!serviceProfile) {
@@ -317,6 +334,13 @@ int StoredServer::save(bool serviceProfile)
             settings.remove("log-level");
         else
             settings.setValue("log-level", m_log_level);
+    }
+
+    for (const auto& option : VpnOptions::all()) {
+        const auto name = QStringLiteral("option-") + QLatin1String(option.key);
+        const auto value = this->option(QLatin1String(option.key));
+        if (value == VpnOptions::defaultValue(option)) settings.remove(name);
+        else settings.setValue(name, value);
     }
 
     settings.endGroup();
@@ -533,3 +557,36 @@ void StoredServer::set_log_level(const int log_level)
     this->m_log_level = log_level;
 }
 
+QVariant StoredServer::option(const QString& key) const
+{
+    const auto* description = VpnOptions::find(key);
+    if (!description) return {};
+    const auto it = m_options.find(key);
+    return it == m_options.end() ? VpnOptions::defaultValue(*description) : *it;
+}
+
+// A value that fails the same check the service applies is not kept: the
+// profile can then never hold something the service would refuse.
+void StoredServer::set_option(const QString& key, const QVariant& value)
+{
+    const auto* description = VpnOptions::find(key);
+    if (!description) return;
+    const auto typed = VpnOptions::typed(*description, value);
+    if (!VpnOptions::valid(*description, QJsonValue::fromVariant(typed))
+        || typed == VpnOptions::defaultValue(*description))
+        m_options.remove(key);
+    else
+        m_options.insert(key, typed);
+}
+
+QJsonObject StoredServer::service_options() const
+{
+    return VpnOptions::changed(m_options);
+}
+
+void StoredServer::set_service_options(const QJsonObject& options)
+{
+    m_options.clear();
+    for (auto it = options.begin(); it != options.end(); ++it)
+        set_option(it.key(), it.value().toVariant());
+}

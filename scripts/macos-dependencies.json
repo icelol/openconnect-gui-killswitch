@@ -3,9 +3,11 @@
   "note": "Pinned upstream inputs for the private macOS dependency prefix. The first source of a component is its archive; further entries are patches applied with -p1. 'files' are the deployed Mach-O names each component provides, most specific component first.",
   "minimum_macos": "14.4",
   "vpnc_script": {
-    "note": "Network configuration script the root service runs for every connection; copied into the bundle unchanged.",
+    "note": "Network configuration script the root service runs for every connection; the pinned upstream revision with one patch for the route to the VPN server on macOS.",
     "url": "https://gitlab.com/openconnect/vpnc-scripts/-/raw/ce9e961bd0f6b867e1c7c35f78f6fb973f6ff101/vpnc-script",
-    "sha256": "f0c4d936a382f07711263242699b5e2d85d1ace37136bb78785d352997c17742"
+    "sha256": "f0c4d936a382f07711263242699b5e2d85d1ace37136bb78785d352997c17742",
+    "patch": "patches/vpnc-script-macos-gateway-route.patch",
+    "patched_sha256": "566f4d03443de3549502787388a26b15b15523b40911e90c91f34e7fdcc6d8a2"
   },
   "components": [
     {

@@ -161,6 +161,39 @@ exit 0
         self.assertEqual(result.returncode, 5)
         self.assertIn("stage=service-bootstrap", result.stderr)
 
+    def default_servers_calls(self, prepare):
+        package = self.base / "media"
+        package.mkdir()
+        prepare(package)
+        self.env["PACKAGE_PATH"] = str(package / "OpenConnect.pkg")
+        result, calls = self.postinstall()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [line for line in calls.splitlines() if "default-servers.json" in line], result
+
+    def test_server_list_next_to_the_package_is_installed_for_all_users(self):
+        written, _ = self.default_servers_calls(
+            lambda package: (package / "default-servers.json").write_text('{"servers":[]}'))
+        self.assertEqual(len(written), 1, written)
+        self.assertTrue(written[0].startswith("install -m 644 -o root -g wheel "), written[0])
+        self.assertTrue(written[0].endswith("/support/default-servers.json"), written[0])
+
+    def test_no_server_list_means_nothing_is_installed(self):
+        written, _ = self.default_servers_calls(lambda package: None)
+        self.assertEqual(written, [])
+
+    def test_linked_or_oversized_server_list_is_ignored_without_failing(self):
+        def link(package):
+            (self.base / "elsewhere.json").write_text('{"servers":[]}')
+            (package / "default-servers.json").symlink_to(self.base / "elsewhere.json")
+        written, _ = self.default_servers_calls(link)
+        self.assertEqual(written, [])
+
+    def test_oversized_server_list_is_ignored_with_a_warning(self):
+        written, result = self.default_servers_calls(
+            lambda package: (package / "default-servers.json").write_text("x" * 70000))
+        self.assertEqual(written, [])
+        self.assertIn("larger than 64 KB", result.stderr)
+
     def test_normal_install_confirms_service_ready(self):
         result, calls = self.postinstall()
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -1,0 +1,793 @@
+diff --git a/libopenconnect.map.in b/libopenconnect.map.in
+index f036c07..5c6d6b5 100644
+--- a/libopenconnect.map.in
++++ b/libopenconnect.map.in
+@@ -132,14 +132,19 @@ OPENCONNECT_5_9 {
+ 	openconnect_set_sni;
+ } OPENCONNECT_5_8;
+ 
+-OPENCONNECT_PRIVATE {
++OPENCONNECT_5_10 {
++ global:
++	openconnect_set_tcp_keepalive;
++} OPENCONNECT_5_9;
++
++OPENCONNECT_PRIVATE { /* 6.00 */
+  global: @SYMVER_TIME@ @SYMVER_GETLINE@ @SYMVER_JAVA@ @SYMVER_ASPRINTF@ @SYMVER_VASPRINTF@ @SYMVER_WIN32_STRERROR@ @SYMVER_WIN32_SETENV@
+-	openconnect_get_tls_library_version;
+-	openconnect_fopen_utf8;
+-	openconnect_open_utf8;
+-	openconnect_sha1;
+-	openconnect_version_str;
+-	openconnect_read_file;
++	openconnect_get_tls_library_version; /* 8.06 */
++	openconnect_fopen_utf8; /* 7.00 */
++	openconnect_open_utf8; /* 7.00 */
++	openconnect_sha1; /* 6.00 */
++	openconnect_version_str; /* 6.00 */
++	openconnect_read_file; /* 8.06 */
+  local:
+ 	*;
+ };
+diff --git a/library.c b/library.c
+index 668a184..f6caa7c 100644
+--- a/library.c
++++ b/library.c
+@@ -1130,6 +1130,13 @@ void openconnect_set_trojan_interval(struct openconnect_info *vpninfo, int secon
+ 	vpninfo->trojan_interval = seconds;
+ }
+ 
++void openconnect_set_tcp_keepalive(struct openconnect_info *vpninfo, int seconds)
++{
++	vpninfo->tcp_keepalive_enabled = 1;
++	if (seconds >= 0)
++		vpninfo->tcp_keepalive_idle = seconds;
++}
++
+ int openconnect_get_idle_timeout(struct openconnect_info *vpninfo)
+ {
+ 	return vpninfo->idle_timeout;
+diff --git a/main.c b/main.c
+index 6c21796..ffabafd 100644
+--- a/main.c
++++ b/main.c
+@@ -204,6 +204,7 @@ enum {
+ 	OPT_USERAGENT,
+ 	OPT_NON_INTER,
+ 	OPT_DTLS_LOCAL_PORT,
++	OPT_TCP_KEEPALIVE,
+ 	OPT_TOKEN_MODE,
+ 	OPT_TOKEN_SECRET,
+ 	OPT_OS,
+@@ -301,6 +302,7 @@ static const struct option long_options[] = {
+ 	OPTION("no-cert-check", 0, OPT_NO_CERT_CHECK),
+ 	OPTION("force-dpd", 1, OPT_FORCE_DPD),
+ 	OPTION("force-trojan", 1, OPT_FORCE_TROJAN),
++	OPTION("tcp-keepalive", 2, OPT_TCP_KEEPALIVE),
+ 	OPTION("non-inter", 0, OPT_NON_INTER),
+ 	OPTION("dtls-local-port", 1, OPT_DTLS_LOCAL_PORT),
+ 	OPTION("token-mode", 1, OPT_TOKEN_MODE),
+@@ -1109,6 +1111,7 @@ static void usage(void)
+ 	printf("      --no-dtls                   %s\n", _("Disable DTLS and ESP"));
+ 	printf("      --dtls-ciphers=LIST         %s\n", _("OpenSSL ciphers to support for DTLS"));
+ 	printf("  -Q, --queue-len=LEN             %s\n", _("Set packet queue limit to LEN pkts"));
++	printf("      --tcp-keepalive{=INTERVAL}  %s\n", _("Enable TCP keepalive (with optional interval in seconds)"));
+ 
+ 	printf("\n%s:\n", _("Local system information"));
+ 	printf("      --useragent=STRING          %s\n", _("HTTP header User-Agent: field"));
+@@ -1588,6 +1591,7 @@ static int autocomplete(int argc, char **argv)
+ 			case OPT_VERSION: /* --version-string */
+ 			case OPT_FORCE_DPD: /* --force-dpd */
+ 			case OPT_FORCE_TROJAN: /* --force-trojan */
++			case OPT_TCP_KEEPALIVE: /* --tcp-keepalive */
+ 			case OPT_DTLS_LOCAL_PORT: /* --dtls-local-port */
+ 			case 'F': /* --form-entry */
+ 			case OPT_GNUTLS_DEBUG: /* --gnutls-debug */
+@@ -2205,6 +2209,9 @@ int main(int argc, char *argv[])
+ 			assert_nonnull_config_arg("force-trojan", config_arg);
+ 			openconnect_set_trojan_interval(vpninfo, atoi(config_arg));
+ 			break;
++		case OPT_TCP_KEEPALIVE:
++			openconnect_set_tcp_keepalive(vpninfo, config_arg ? atoi(config_arg) : 0);
++			break;
+ 		case OPT_DTLS_LOCAL_PORT:
+ 			assert_nonnull_config_arg("dtls-local-port", config_arg);
+ 			vpninfo->dtls_local_port = atoi(config_arg);
+diff --git a/openconnect-internal.h b/openconnect-internal.h
+index 7a836e9..78d701d 100644
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -528,6 +528,8 @@ struct openconnect_info {
+ 	time_t last_trojan;
+ 	int no_http_keepalive;
+ 	int dump_http_traffic;
++	int tcp_keepalive_enabled;
++	int tcp_keepalive_idle;
+ 
+ 	int token_mode;
+ 	int token_bypassed;
+@@ -1607,6 +1609,8 @@ void buf_append_xmlescaped(struct oc_text_buf *buf, const char *str);
+ void buf_append_be16(struct oc_text_buf *buf, uint16_t val);
+ void buf_append_be32(struct oc_text_buf *buf, uint32_t val);
+ void buf_append_le16(struct oc_text_buf *buf, uint16_t val);
++void buf_append_le32(struct oc_text_buf *buf, uint32_t val);
++void buf_append_zeroes(struct oc_text_buf *buf, int len);
+ void buf_append_hex(struct oc_text_buf *buf, const void *str, unsigned len);
+ int buf_append_utf16le(struct oc_text_buf *buf, const char *utf8);
+ int get_utf8char(const char **utf8);
+diff --git a/openconnect.8.in b/openconnect.8.in
+index 293d3ac..ce10025 100644
+--- a/openconnect.8.in
++++ b/openconnect.8.in
+@@ -57,6 +57,7 @@ openconnect \- Multi-protocol VPN client, for Cisco AnyConnect VPNs and others
+ .OP \-\-pfs
+ .OP \-\-no\-dtls
+ .OP \-\-no\-http\-keepalive
++.OP \-\-tcp\-keepalive interval
+ .OP \-\-no\-passwd
+ .OP \-\-no\-xmlpost
+ .OP \-\-non\-inter
+@@ -111,7 +112,9 @@ may be disabled with
+ but is preferred when correctly supported by the server and network
+ for performance reasons. (TCP performs poorly and unreliably over
+ TCP-based tunnels; see
+-.IR https://web.archive.org/web/20230228035749/https://sites.inka.de/~W1011/devel/tcp-tcp.html .)
++.UR https://web.archive.org/web/20230228035749/https://sites.inka.de/~W1011/devel/tcp-tcp.html
++tcp-tcp.html
++.UE .)
+ 
+ .SH OPTIONS
+ .TAG opt-config
+@@ -632,6 +635,15 @@ setting.
+ .B \-\-no\-dtls
+ Disable DTLS and ESP
+ .TAG opt-no-http-keepalive
++.TAG opt-tcp-keepalive
++.TP
++.B \-\-tcp\-keepalive\fR[=\fIINTERVAL\fR]
++Enable TCP keepalive on the TLS connection. This prevents stateful
++firewalls from dropping the idle TCP session when traffic is being
++carried over DTLS/ESP. If
++.I INTERVAL
++is specified, it sets the keepalive idle time in seconds; otherwise the
++system default is used.
+ .TP
+ .B \-\-no\-http\-keepalive
+ Version 8.2.2.5 of the Cisco ASA software has a bug where it will forget
+diff --git a/openconnect.h b/openconnect.h
+index 136f181..396d6ec 100644
+--- a/openconnect.h
++++ b/openconnect.h
+@@ -33,9 +33,12 @@ extern "C" {
+ #endif
+ 
+ #define OPENCONNECT_API_VERSION_MAJOR 5
+-#define OPENCONNECT_API_VERSION_MINOR 9
++#define OPENCONNECT_API_VERSION_MINOR 10
+ 
+ /*
++ * API version 5.10:
++ *  - Add openconnect_set_tcp_keepalive()
++ *
+  * API version 5.9 (v9.12; 2023-05-20):
+  *  - Add openconnect_set_sni()
+  *
+@@ -653,6 +656,7 @@ const char *openconnect_get_ifname(struct openconnect_info *);
+ void openconnect_set_reqmtu(struct openconnect_info *, int reqmtu);
+ void openconnect_set_dpd(struct openconnect_info *, int min_seconds);
+ void openconnect_set_trojan_interval(struct openconnect_info *, int seconds);
++void openconnect_set_tcp_keepalive(struct openconnect_info *, int seconds);
+ int openconnect_get_idle_timeout(struct openconnect_info *);
+ time_t openconnect_get_auth_expiration(struct openconnect_info *);
+ 
+diff --git a/openssl.c b/openssl.c
+index 761cb03..e7de0cb 100644
+--- a/openssl.c
++++ b/openssl.c
+@@ -2067,7 +2067,6 @@ int openconnect_open_https(struct openconnect_info *vpninfo)
+ 	vpninfo->ssl_write = openconnect_openssl_write;
+ 	vpninfo->ssl_gets = openconnect_openssl_gets;
+ 
+-
+ 	vpn_progress(vpninfo, PRG_INFO, _("Connected to HTTPS on %s with ciphersuite %s\n"),
+ 		     vpninfo->hostname, vpninfo->cstp_cipher);
+ 
+diff --git a/ppp.c b/ppp.c
+index ce1f471..96cdc52 100644
+--- a/ppp.c
++++ b/ppp.c
+@@ -1256,8 +1256,12 @@ static int ppp_mainloop(struct openconnect_info *vpninfo, int dtls,
+ 		case PPP_LCP:
+ 		case PPP_IPCP:
+ 		case PPP_IP6CP:
+-			if ((proto == PPP_IPCP && !ppp->want_ipv4) || (proto == PPP_IP6CP && !ppp->want_ipv6))
++			if ((proto == PPP_IPCP && !ppp->want_ipv4) || (proto == PPP_IP6CP && !ppp->want_ipv6)) {
++				vpn_progress(vpninfo, PRG_DEBUG,
++					     _("Sending Protocol-Reject for %s\n"),
++					     proto_names(proto));
+ 				goto reject;
++			}
+ 			if (payload_len < 4)
+ 				goto short_pkt;
+ 			if ((ret = handle_config_packet(vpninfo, proto, pp, payload_len)) < 0)
+@@ -1301,12 +1305,10 @@ static int ppp_mainloop(struct openconnect_info *vpninfo, int dtls,
+ 			break;
+ 
+ 		default:
++			vpn_progress(vpninfo, PRG_INFO,
++				     _("Sending Protocol-Reject for unknown protocol 0x%04x\n"),
++				     proto);
+ 		reject:
+-			vpn_progress(vpninfo, PRG_ERR,
+-				     _("Sending Protocol-Reject for %s. Payload:\n"),
+-				     proto_names(proto));
+-			dump_buf_hex(vpninfo, PRG_ERR, '>', pp, payload_len);
+-
+ 			/* The rejected protocol MUST occupy 2 bytes prior to the rejected packet contents.
+ 			 * (https://tools.ietf.org/html/rfc1661#section-5.7). We can clobber these bytes
+ 			 * because we are throwing out this packet anyway.
+diff --git a/pulse.c b/pulse.c
+index 0f45deb..f92aa22 100644
+--- a/pulse.c
++++ b/pulse.c
+@@ -78,6 +78,7 @@
+ #define PROMPT_USERNAME		2
+ #define PROMPT_PASSWORD		4
+ #define PROMPT_GTC_NEXT		0x10000
++#define PROMPT_JUNIPER_2021	0x20000
+ 
+ /* Request codes for the Juniper Expanded/2 auth requests. */
+ #define J2_PASSCHANGE	0x43
+@@ -141,6 +142,29 @@ static void buf_fill_eap_len(struct oc_text_buf *buf, int ofs)
+ 		store_be16(buf->data + ofs + 2, buf->pos - ofs);
+ }
+ 
++static int buf_append_avp_hdr(struct oc_text_buf *buf, uint32_t code)
++{
++	int ofs = -1;
++
++	if (!buf_error(buf))
++		ofs = buf->pos;
++	buf_append_be32(buf, code);
++	buf_append_be32(buf, AVP_MANDATORY << 24); /* length filled later */
++	return ofs;
++}
++
++static void buf_fill_avp_len(struct oc_text_buf *buf, int ofs)
++{
++	if (ofs >= 0 && !buf_error(buf) && buf->pos >= ofs + 8) {
++		int len = buf->pos - ofs;
++		store_be32(buf->data + ofs + 4, (AVP_MANDATORY << 24) + len);
++		if (len & 3) {
++			uint32_t pad = 0;
++			buf_append_bytes(buf, &pad, 4 - (len & 3));
++		}
++	}
++}
++
+ static void buf_append_avp(struct oc_text_buf *buf, uint32_t type, const void *bytes, int len)
+ {
+ 	buf_append_be32(buf, type);
+@@ -1012,7 +1036,6 @@ static int pulse_request_user_auth(struct openconnect_info *vpninfo, struct oc_t
+ {
+ 	struct oc_auth_form f;
+ 	struct oc_form_opt o[2];
+-	unsigned char eap_avp[23];
+ 	int l;
+ 	int ret;
+ 
+@@ -1054,7 +1077,9 @@ static int pulse_request_user_auth(struct openconnect_info *vpninfo, struct oc_t
+ 	}
+ 	if (o[1]._value) {
+ 		l = strlen(o[1]._value);
+-		if (l > 253) {
++		/* For PROMPT_JUNIPER_2021, official client truncates password
++		 * at 18 characters. */
++		if (!(prompt_flags & PROMPT_JUNIPER_2021) && l > 253) {
+ 			free_pass(&o[1]._value);
+ 			return -EINVAL;
+ 		}
+@@ -1065,32 +1090,35 @@ static int pulse_request_user_auth(struct openconnect_info *vpninfo, struct oc_t
+ 		l = 0;
+ 	}
+ 
+-	/* AVP flags+mandatory+length */
+-	store_be32(eap_avp, AVP_CODE_EAP_MESSAGE);
+-	store_be32(eap_avp + 4, (AVP_MANDATORY << 24) + sizeof(eap_avp) + l);
+-
+-	/* EAP header: code/ident/len */
+-	eap_avp[8] = EAP_RESPONSE;
+-	eap_avp[9] = eap_ident;
+-	store_be16(eap_avp + 10, l + 15); /* EAP length */
+-	store_be32(eap_avp + 12, EXPANDED_JUNIPER);
+-	store_be32(eap_avp + 16, 2);
++	if (prompt_flags & PROMPT_JUNIPER_2021) {
++		int avp_ofs, eap_ofs, i;
+ 
+-	/* EAP Juniper/2 payload: 02 02 <len> <password> */
+-	eap_avp[20] = eap_avp[21] = 0x02;
+-	eap_avp[22] = l + 2; /* Why 2? */
+-	buf_append_bytes(reqbuf, eap_avp, sizeof(eap_avp));
+-	if (o[1]._value) {
+-		buf_append_bytes(reqbuf, o[1]._value, l);
+-		free_pass(&o[1]._value);
+-	}
+-
+-	/* Padding */
+-	if ((sizeof(eap_avp) + l) & 3) {
+-		uint32_t pad = 0;
+-
+-		buf_append_bytes(reqbuf, &pad,
+-				 4 - ((sizeof(eap_avp) + l) & 3));
++		avp_ofs = buf_append_avp_hdr(reqbuf, AVP_CODE_EAP_MESSAGE);
++		eap_ofs = buf_append_eap_hdr(reqbuf, EAP_RESPONSE, eap_ident, EAP_TYPE_EXPANDED, 5);
++		buf_append_bytes(reqbuf, "\x01", 1);
++		/* Truncate password at 18 characters. */
++		i = MIN(l, 18);
++		if (o[1]._value) {
++			buf_append_bytes(reqbuf, o[1]._value, i);
++			free_pass(&o[1]._value);
++		}
++		for ( ; i < 18; i++)
++			buf_append_bytes(reqbuf, "\0", 1);
++		buf_fill_eap_len(reqbuf, eap_ofs);
++		buf_fill_avp_len(reqbuf, avp_ofs);
++	} else {
++		int avp_ofs, eap_ofs;
++		unsigned char hdr[3] = { 0x02, 0x02, l + 2 };
++
++		avp_ofs = buf_append_avp_hdr(reqbuf, AVP_CODE_EAP_MESSAGE);
++		eap_ofs = buf_append_eap_hdr(reqbuf, EAP_RESPONSE, eap_ident, EAP_TYPE_EXPANDED, 2);
++		buf_append_bytes(reqbuf, hdr, 3);
++		if (o[1]._value) {
++			buf_append_bytes(reqbuf, o[1]._value, l);
++			free_pass(&o[1]._value);
++		}
++		buf_fill_eap_len(reqbuf, eap_ofs);
++		buf_fill_avp_len(reqbuf, avp_ofs);
+ 	}
+ 
+ 	ret = 0;
+@@ -1842,6 +1870,22 @@ static int pulse_authenticate(struct openconnect_info *vpninfo, int connecting)
+ 						       "Try Juniper mode (--protocol=nc)\n"));
+ 					goto bad_eap;
+ 
++				case 5: /* Recent Juniper password */
++					j2_found = 1;
++					j2_code = avp_c[12];
++					prompt_flags |= PROMPT_JUNIPER_2021;
++					if (j2_code == J2_PASSREQ) {
++						/* No idea what remaining 5 bytes do. */
++						if (avp_len != 18)
++							goto auth_unknown;
++					} else {
++						/* Unclear if other codes match "J2" codes.
++						 * I have observed 0x02 for "new PIN",
++						 * but no other codes. */
++						goto auth_unknown;
++					}
++					break;
++
+ 				default:
+ 					goto auth_unknown;
+ 				}
+@@ -2567,7 +2611,8 @@ static int handle_main_config_packet(struct openconnect_info *vpninfo,
+    encryption key, however large the latter is.
+ */
+ static int handle_esp_config_packet(struct openconnect_info *vpninfo,
+-				    unsigned char *bytes, int len)
++				    unsigned char *bytes, int len,
++				    struct oc_text_buf *resp)
+ {
+ #ifdef HAVE_ESP
+ 	struct esp *esp;
+@@ -2618,29 +2663,32 @@ static int handle_esp_config_packet(struct openconnect_info *vpninfo,
+ 
+ 	esp = &vpninfo->esp_in[vpninfo->current_esp_in];
+ 
+-	/* Now, using the buffer in which we received the original packet (which
+-	 * we trust our caller made large enough), create an appropriate reply.
+-	 * A reply packet contains two sets of ESP information, as we are expected
+-	 * to send our own followed by a copy of what the server sent to us. */
++	/* Build the response in resp. A reply contains two sets of ESP
++	 * information: our own followed by a copy of what the server sent. */
++	buf_truncate(resp);
+ 
+-	/* Adjust the length in the IF-T/TLS header */
+-	store_be32(bytes + 8, 0x40 + 2 * secretslen);
++	/* IF-T/TLS header (length filled by send_ift_packet) */
++	buf_append_ift_hdr(resp, VENDOR_JUNIPER, 1);
+ 
+-	/* Copy the server's own ESP information into place */
+-	memmove(bytes + secretslen + 0x3a, bytes + 0x34, secretslen + 0x06);
++	/* 16 bytes zeroes + ESP identifier + 4 zeroes */
++	buf_append_zeroes(resp, 16);
++	buf_append_be32(resp, 0x21202400);
++	buf_append_be32(resp, 0);		/* 0x24: zeroes */
++	buf_append_be32(resp, 0x24 + 2 * (secretslen + 6));	/* 0x28: payload_len */
++	buf_append_be32(resp, 0x08 + 2 * (secretslen + 6));	/* 0x2c: inner_len */
++	buf_append_be32(resp, 0x01000000);	/* 0x30: constant (sub-type?) */
+ 
+-	/* Adjust other length fields. */
+-	store_be32(bytes + 0x28, 0x30 + 2 * secretslen);
+-	store_be32(bytes + 0x2c, 0x14 + 2 * secretslen);
++	/* Our SPI (little-endian) + secrets length + our keys */
++	buf_append_le32(resp, load_be32(&esp->spi));
++	buf_append_be16(resp, secretslen);
++	buf_append_bytes(resp, esp->enc_key, vpninfo->enc_key_len);
++	buf_append_bytes(resp, esp->hmac_key, vpninfo->hmac_key_len);
++	buf_append_zeroes(resp, secretslen - vpninfo->enc_key_len - vpninfo->hmac_key_len);
+ 
+-	/* Store the SPI. Bizarrely little-endian again. */
+-	store_le32(bytes + 0x34, load_be32(&esp->spi));
+-	memcpy(bytes + 0x3a, esp->enc_key, vpninfo->enc_key_len);
+-	memcpy(bytes + 0x3a + vpninfo->enc_key_len, esp->hmac_key, vpninfo->hmac_key_len);
+-	memset(bytes + 0x3a + vpninfo->enc_key_len + vpninfo->hmac_key_len,
+-	       0, 0x40 - vpninfo->enc_key_len - vpninfo->hmac_key_len);
++	/* Copy of server's SPI + secrets_len + secrets */
++	buf_append_bytes(resp, bytes + 0x34, secretslen + 0x06);
+ 
+-	return 0;
++	return buf_error(resp);
+ #else
+ 	return -EINVAL;
+ #endif
+@@ -2660,6 +2708,8 @@ int pulse_connect(struct openconnect_info *vpninfo)
+ 			return ret;
+ 	}
+ 
++	reqbuf = buf_alloc();
++
+ 	while (1) {
+ 		uint32_t pkt_type, config_len;
+ 
+@@ -2669,8 +2719,10 @@ int pulse_connect(struct openconnect_info *vpninfo)
+ 		bytes = malloc(config_len);
+ 
+ 		for (int ii = 0; ii < config_len; ii += ret) {
+-			if (!bytes)
+-				return -ENOMEM;
++			if (!bytes) {
++				ret = -ENOMEM;
++				goto out;
++			}
+ 
+ 			ret = recv_ift_packet(vpninfo, bytes + ii, MAX(config_len - ii, TLS_RECORD_MAX));
+ 			if (ret < 0)
+@@ -2756,23 +2808,22 @@ int pulse_connect(struct openconnect_info *vpninfo)
+ 			break;
+ 
+ 		case 0x21202400:
+-			ret = handle_esp_config_packet(vpninfo, bytes, config_len);
++			ret = handle_esp_config_packet(vpninfo, bytes, config_len, reqbuf);
+ 			if (ret) {
+ 				vpninfo->dtls_state = DTLS_DISABLED;
+ 				continue;
+ 			}
+ 
+-			/* It has created a response packet to send. */
+-			ret = send_ift_bytes(vpninfo, bytes, load_be32(bytes + 8));
++			/* Send the ESP response */
++			ret = send_ift_packet(vpninfo, reqbuf);
+ 			if (ret)
+ 				goto out;
+ 
+ 			/* Tell server to enable ESP handling */
+-			reqbuf = buf_alloc();
++			buf_truncate(reqbuf);
+ 			buf_append_ift_hdr(reqbuf, VENDOR_JUNIPER, 5);
+ 			buf_append(reqbuf, "ncmo=1\n%c", 0);
+ 			ret = send_ift_packet(vpninfo, reqbuf);
+-			buf_free(reqbuf);
+ 			if (ret)
+ 				goto out;
+ 
+@@ -2809,6 +2860,7 @@ int pulse_connect(struct openconnect_info *vpninfo)
+ 
+  out:
+ 	free(bytes);
++	buf_free(reqbuf);
+ 	return ret;
+ }
+ 
+@@ -2899,7 +2951,10 @@ int pulse_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable)
+ 			vpninfo->cstp_pkt = pkt = NULL;
+ 			work_done = 1;
+ 			continue;
+-		case 1:
++		case 1: {
++			struct oc_text_buf *resp = NULL;
++			struct pkt *resp_pkt = NULL;
++
+ 			if (payload_len < 0x6a ||
+ 			    load_be32(pkt->data + 0x10) != 0x21202400 ||
+ 			    load_be32(pkt->data + 0x18) != payload_len ||
+@@ -2910,20 +2965,30 @@ int pulse_mainloop(struct openconnect_info *vpninfo, int *timeout, int readable)
+ 
+ 			dump_buf_hex(vpninfo, PRG_TRACE, '<', (void *)&vpninfo->cstp_pkt->pulse.vendor, pkt_len);
+ 
+-			ret = handle_esp_config_packet(vpninfo, (void *)&pkt->pulse.vendor, pkt_len);
+-			if (ret) {
++			resp = buf_alloc();
++			ret = handle_esp_config_packet(vpninfo, (void *)&pkt->pulse.vendor, pkt_len, resp);
++			if (!ret) {
++				resp_pkt = alloc_pkt(vpninfo, resp->pos - 16);
++				if (!resp_pkt)
++					ret = -ENOMEM;
++			}
++			if (!ret) {
++				memcpy(&resp_pkt->pulse.vendor, resp->data, resp->pos);
++				store_be32(&resp_pkt->pulse.len, resp->pos);
++				resp_pkt->len = resp->pos - 16;
++				queue_packet(&vpninfo->tcp_control_queue, resp_pkt);
++
++				print_esp_keys(vpninfo, _("new incoming"), &vpninfo->esp_in[vpninfo->current_esp_in]);
++				print_esp_keys(vpninfo, _("new outgoing"), &vpninfo->esp_out);
++			} else {
+ 				vpn_progress(vpninfo, PRG_ERR,
+ 					     _("ESP rekey failed\n"));
+ 				vpninfo->proto->udp_close(vpninfo);
+-				continue;
+ 			}
+-			vpninfo->cstp_pkt = NULL;
+-			pkt->len = load_be32(&pkt->pulse.len) - 16;
+-			queue_packet(&vpninfo->tcp_control_queue, pkt);
+ 
+-			print_esp_keys(vpninfo, _("new incoming"), &vpninfo->esp_in[vpninfo->current_esp_in]);
+-			print_esp_keys(vpninfo, _("new outgoing"), &vpninfo->esp_out);
++			buf_free(resp);
+ 			continue;
++		}
+ 
+ 		case 0x93: {
+ 			/* Expected contents are "errorType=%d errorString=%s\n". Known values:
+diff --git a/ssl.c b/ssl.c
+index b64c897..78862f6 100644
+--- a/ssl.c
++++ b/ssl.c
+@@ -36,7 +36,9 @@
+ #endif
+ 
+ /* setsockopt and TCP_NODELAY */
+-#ifndef _WIN32
++#ifdef _WIN32
++#include <mstcpip.h>
++#else
+ #include <netinet/tcp.h>
+ #include <sys/socket.h>
+ #endif
+@@ -261,6 +263,70 @@ static int set_tcp_nodelay(struct openconnect_info *vpninfo, int ssl_sock)
+ 	return 0;
+ }
+ 
++static int set_tcp_keepalive(struct openconnect_info *vpninfo, int ssl_sock)
++{
++	int keepalive = vpninfo->tcp_keepalive_enabled;
++	if (!keepalive) {
++		return 0;
++	}
++
++	int keepidle = vpninfo->tcp_keepalive_idle;
++
++	/* Enable TCP keepalive */
++	if (setsockopt(ssl_sock, SOL_SOCKET, SO_KEEPALIVE, (void *)&keepalive, sizeof(keepalive)) < 0) {
++		vpn_perror(vpninfo,
++			   _("Failed setsockopt(SO_KEEPALIVE) on TLS socket:"));
++#ifdef _WIN32
++		return WSAGetLastError();
++#else
++		return -errno;
++#endif
++	}
++
++#ifdef TCP_KEEPIDLE
++	/* Linux, FreeBSD */
++	if (keepidle > 0 && setsockopt(ssl_sock, IPPROTO_TCP, TCP_KEEPIDLE, (void *)&keepidle, sizeof(keepidle)) < 0) {
++		vpn_perror(vpninfo,
++			_("Failed setsockopt(TCP_KEEPIDLE) on TLS socket:"));
++	}
++#elif defined(TCP_KEEPALIVE)
++	/* macOS */
++	if (keepidle > 0 && setsockopt(ssl_sock, IPPROTO_TCP, TCP_KEEPALIVE, (void *)&keepidle, sizeof(keepidle)) < 0) {
++		vpn_perror(vpninfo,
++			_("Failed setsockopt(TCP_KEEPALIVE) on TLS socket:"));
++	}
++#elif defined(_WIN32)
++	/* Windows: no setsockopt(TCP_KEEPIDLE) on older versions; SIO_KEEPALIVE_VALS
++	   requires an interval, so match the Linux TCP_KEEPINTVL default (75s). */
++	if (keepidle > 0) {
++		struct tcp_keepalive alive = {
++			.onoff = 1,
++			.keepalivetime = (u_long)keepidle * 1000,
++			.keepaliveinterval = 75000,
++		};
++		DWORD bytes;
++		if (WSAIoctl(ssl_sock, SIO_KEEPALIVE_VALS, &alive, sizeof(alive),
++			     NULL, 0, &bytes, NULL, NULL) == SOCKET_ERROR) {
++			vpn_perror(vpninfo,
++				_("Failed WSAIoctl(SIO_KEEPALIVE_VALS) on TLS socket:"));
++		}
++	}
++#else
++	/* Other unsupported platform */
++	#warning Do not know how to set keepidle on this platform
++	keepidle = 0;  // indicate that system defaults have been accepted.
++#endif
++
++	if (keepidle > 0) {
++		vpn_progress(vpninfo, PRG_DEBUG,
++			   _("TCP keepalive enabled: idle=%ds\n"), keepidle);
++	} else {
++		vpn_progress(vpninfo, PRG_DEBUG,
++			   _("TCP keepalive enabled with system defaults\n"));
++	}
++
++	return 0;
++}
+ 
+ int connect_https_socket(struct openconnect_info *vpninfo)
+ {
+@@ -564,8 +630,13 @@ int connect_https_socket(struct openconnect_info *vpninfo)
+ 				goto reconnect;
+ 			}
+ 			ssl_sock = err;
++			goto out;
+ 		}
+ 	}
++
++	/* Ensure that this channel remains open even when most traffic passes through UDP */
++	set_tcp_keepalive(vpninfo, ssl_sock);
++
+  out:
+ 	/* If proxy processing returned -EAGAIN to reconnect before attempting
+ 	   further auth, and we failed to reconnect, we have to clean up here. */
+diff --git a/textbuf.c b/textbuf.c
+index d528b68..5eb470a 100644
+--- a/textbuf.c
++++ b/textbuf.c
+@@ -188,6 +188,26 @@ void buf_append_le16(struct oc_text_buf *buf, uint16_t val)
+ 	buf_append_bytes(buf, b, 2);
+ }
+ 
++void buf_append_le32(struct oc_text_buf *buf, uint32_t val)
++{
++	unsigned char b[4];
++
++	store_le32(b, val);
++
++	buf_append_bytes(buf, b, 4);
++}
++
++void buf_append_zeroes(struct oc_text_buf *buf, int len)
++{
++	if (!buf || buf->error)
++		return;
++	if (buf_ensure_space(buf, len + 1))
++		return;
++	memset(buf->data + buf->pos, 0, len);
++	buf->pos += len;
++	buf->data[buf->pos] = 0;
++}
++
+ void buf_append_hex(struct oc_text_buf *buf, const void *str, unsigned len)
+ {
+ 	const unsigned char *data = str;
+diff --git a/vhost.c b/vhost.c
+index ae19c3f..99684a2 100644
+--- a/vhost.c
++++ b/vhost.c
+@@ -33,6 +33,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <signal.h>
++#include <stddef.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -61,8 +62,11 @@ static int setup_vring(struct openconnect_info *vpninfo, int idx)
+ 		return -EINVAL;
+ 
+ 	vring->desc = calloc(vpninfo->vhost_ring_size, sizeof(*vring->desc));
+-	vring->avail = calloc(vpninfo->vhost_ring_size + 3, 2);
+-	vring->used = calloc(1 + (vpninfo->vhost_ring_size * 2), 4);
++	/* VIRTIO_RING_F_EVENT_IDX adds a 16-bit index after each ring. */
++	vring->avail = calloc(1, offsetof(struct vring_avail, ring[vpninfo->vhost_ring_size]) +
++			      sizeof(uint16_t));
++	vring->used = calloc(1, offsetof(struct vring_used, ring[vpninfo->vhost_ring_size]) +
++			     sizeof(uint16_t));
+ 
+ 	if (!vring->desc || !vring->avail || !vring->used)
+ 		return -ENOMEM;
+@@ -143,19 +147,21 @@ static int setup_vring(struct openconnect_info *vpninfo, int idx)
+ 
+ static int testaddr(unsigned long addr)
+ {
+-	void *res = mmap((void *)addr, getpagesize(), PROT_NONE,
+-			 MAP_FIXED|MAP_ANONYMOUS, -1, 0);
+-	if (res == MAP_FAILED) {
+-		if (errno == EEXIST || errno == EINVAL)
++	size_t len = getpagesize();
++	void *want = (void *)addr;
++	unsigned char vec;
++
++	/* Use a hint so we never replace an existing mapping. EINVAL from
++	 * a deliberately invalid MAP_FIXED request doesn't validate addr. */
++	void *res = mmap(want, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	if (res != MAP_FAILED) {
++		int exact = res == want;
++		munmap(res, len);
++		if (exact)
+ 			return 1;
+-
+-		/* We get ENOMEM for a bad virtual address */
+-		return 0;
+ 	}
+-	/* It shouldn't actually succeed without either MAP_SHARED or
+-	 * MAP_PRIVATE in the flags, but just in case... */
+-	munmap((void *)addr, getpagesize());
+-	return 1;
++	/* The hint can also be ignored because the page is already mapped. */
++	return mincore(want, len, &vec) == 0;
+ }
+ 
+ static int find_vmem_range(struct openconnect_info *vpninfo,
+@@ -424,14 +430,13 @@ void shutdown_vhost(struct openconnect_info *vpninfo)
+  *		struct virtq_used_elem ring[ Queue Size ];
+  *		le16 avail_event;
+  *	};
+- *
+- * So if we thought of it as an array of 16-bit values, 'flags' would
+- * be at element [0], 'idx' at [1], the ring would start at [2], the
+- * *second* element of the ring would be at [ 2 + 4 ] since each element
+- * is as big as four 16-bit values, and thus avail_event would be at
+- *  [2 + 4 * RING_SIZE ]
+  */
+-#define AVAIL_EVENT(v, r) ((&(r)->used->flags)[2 + ((v)->vhost_ring_size * 4)])
++static uint16_t get_avail_event(const struct openconnect_info *vpninfo, const struct oc_vring *ring)
++{
++	uint16_t event;
++	memcpy(&event, &ring->used->ring[vpninfo->vhost_ring_size], sizeof(event));
++	return vio16(event);
++}
+ 
+ static void dump_vring(struct openconnect_info *vpninfo, struct oc_vring *ring)
+ {
+@@ -442,13 +447,15 @@ static void dump_vring(struct openconnect_info *vpninfo, struct oc_vring *ring)
+ 
+ 	vpn_progress(vpninfo, PRG_ERR, "#   ADDR         AVAIL         USED\n");
+ 
+-	/* Not an off-by-one; it's dumping avail_event and used_event too. */
+-	for (int i = 0; i < vpninfo->vhost_ring_size + 1; i++)
++	for (int i = 0; i < vpninfo->vhost_ring_size; i++)
+ 		vpn_progress(vpninfo, PRG_ERR,
+ 			     "%d %p %x %x\n", i,
+ 			     (void *)(unsigned long)vio64(ring->desc[i].addr),
+ 			     vio16(ring->avail->ring[i]),
+ 			     vio32(ring->used->ring[i].id));
++
++	vpn_progress(vpninfo, PRG_ERR, "used_event %x avail_event %x\n",
++		     vio16(USED_EVENT(vpninfo, ring)), get_avail_event(vpninfo, ring));
+ }
+ 
+ /* With thanks to Eugenio Pérez Martin <eperezma@redhat.com> for writing
+@@ -545,7 +552,7 @@ static inline int process_ring(struct openconnect_info *vpninfo, int tx, uint64_
+ 			 * our CPU on the RX and crypto; there's not a lot of point
+ 			 * otherwise. */
+ 			if (!*kick && vpninfo->incoming_queue.count < vpninfo->max_qlen / 2 &&
+-			    next_avail == AVAIL_EVENT(vpninfo, ring)) {
++			    next_avail == get_avail_event(vpninfo, ring)) {
+ 				if (!os_write_tun(vpninfo, this)) {
+ 					vpninfo->stats.rx_pkts++;
+ 					vpninfo->stats.rx_bytes += this->len;
+@@ -588,9 +595,9 @@ static inline int process_ring(struct openconnect_info *vpninfo, int tx, uint64_
+ 
+ 		ring->avail->idx = vio16(++next_avail);
+ 		barrier();
+-		uint16_t avail_event = AVAIL_EVENT(vpninfo, ring);
++		uint16_t avail_event = get_avail_event(vpninfo, ring);
+ 		barrier();
+-		if (avail_event == vio16(next_avail-1))
++		if (avail_event == (uint16_t)(next_avail - 1))
+ 			*kick = 1;
+ 
+ 		desc = ring->avail->ring[next_avail & ring_mask];

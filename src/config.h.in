@@ -24,6 +24,7 @@
 #cmakedefine PROJ_GNUTLS_DEBUG
 #cmakedefine PROJ_PKCS11
 #cmakedefine OCGUI_HAVE_TLS12_API
+#cmakedefine OCGUI_HAVE_SESSION_OPTIONS
 
 #cmakedefine APP_NAME "@APP_NAME@"
 
