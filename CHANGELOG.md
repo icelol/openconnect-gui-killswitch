@@ -1,5 +1,10 @@
 History of user-visible changes.
 
+## [v1.4.1](docs/releases/v1.4.1.md)
+
+- Windows: the application crashed when the password prompt was due, so connecting was impossible. The compiler had turned the calls that ask Windows about Windows Hello into calls to address 0; the hand-written declarations of the system interfaces were moved out of the unnamed namespace, and the Windows build now checks the finished program for such calls.
+- Documentation: with Smart App Control turned on, Windows 11 does not run the unsigned installer.
+
 ## [v1.4.0](docs/releases/v1.4.0.md)
 
 - Kill switch: it is no longer turned on before the VPN server's address is known. If the name does not resolve, the block is not enabled and the network stays open; with the block already on, the window keeps the reason and the ways out on screen.

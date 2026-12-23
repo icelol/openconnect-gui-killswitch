@@ -8,7 +8,9 @@ the destination computer. The application supports OpenConnect protocols; it doe
 not import OpenVPN `.ovpn` or WireGuard profiles.
 
 1. Download the Windows x64 setup EXE from the project's Releases page.
-2. Run it and approve the Windows administrator prompt. There is no need to
+2. Run it and approve the Windows administrator prompt. If Smart App Control is turned on
+   in Windows 11, the system does not run the installer: it is not signed with a
+   publisher certificate, and that feature has no exception for a single program. There is no need to
    close an open client window: setup closes it and opens it again after the
    update. The block and its saved state are not changed by that. The protected
    service is installed in Program Files and starts with Windows. Opening the

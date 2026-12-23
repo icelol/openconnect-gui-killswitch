@@ -67,6 +67,9 @@ if(WIN32)
     list(APPEND ${PROJECT_NAME}_SRCS NetworkGuardWin.cpp WindowsSystemService.cpp WindowsSystemService.h WindowsDnsBootstrap.cpp WindowsDnsBootstrap.h)
     # The remembered VPN password: Credential Manager and Windows Hello.
     list(APPEND ${PROJECT_NAME}_SRCS SecretStoreWin.cpp)
+    # Calls into Windows through hand-declared interfaces: the compiler must not
+    # reason about which classes implement them (see SecretStoreWin.cpp).
+    set_source_files_properties(SecretStoreWin.cpp PROPERTIES COMPILE_OPTIONS "-fno-devirtualize;-fno-devirtualize-speculatively")
 else()
     # The remembered VPN password: the login keychain and LocalAuthentication.
     # Objective-C++; the C++ compiler takes a .mm file as such, so no second

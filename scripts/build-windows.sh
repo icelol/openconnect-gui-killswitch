@@ -9,6 +9,18 @@ export PKG_CONFIG_PATH="$project_dir/build/deps/openconnect/lib/pkgconfig${PKG_C
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOCGUI_SYSTEM_DEPS=ON -DBUILD_TESTING=ON
 cmake --build build -j 4 -- -k 0
 ctest --test-dir build --output-on-failure
+# A call that the compiler or the linker resolved to address 0 (a virtual call
+# it judged impossible, a missing weak symbol) is encoded as a call to the
+# 4 GiB boundary below the image. 1.4.0 shipped with four of them in the code
+# that asks Windows about Windows Hello, and crashed there. None may remain.
+null_calls=$(objdump -d --no-show-raw-insn build/bin/openconnect-gui.exe | grep -cE 'call[a-z]*[[:space:]]+0x100000000([^0-9a-f]|$)' || true)
+if [ "$null_calls" != 0 ]; then
+    printf 'openconnect-gui.exe contains %s call(s) to address 0:\n' "$null_calls" >&2
+    objdump -d --no-show-raw-insn build/bin/openconnect-gui.exe \
+        | awk '/^[0-9a-f]+ <.*>:$/ { name = $2 } /call[a-z]*[[:space:]]+0x100000000([^0-9a-f]|$)/ { print "  " name " " $1 }' >&2
+    exit 1
+fi
+printf 'PASS: no call to address 0 in openconnect-gui.exe\n'
 stage="$project_dir/dist/windows-stage"
 if [ -d "$stage" ]; then rm -rf "$stage"; fi
 mkdir -p "$stage" "$project_dir/dist"

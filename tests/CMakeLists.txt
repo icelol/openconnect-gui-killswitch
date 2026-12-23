@@ -17,6 +17,8 @@ if(APPLE)
     set_source_files_properties("${secret_store_platform}" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
     set(secret_store_platform "${PROJECT_SOURCE_DIR}/src/SecretStoreWin.cpp")
+    # As in src/CMakeLists.txt: calls into Windows through hand-declared interfaces.
+    set_source_files_properties("${secret_store_platform}" PROPERTIES COMPILE_OPTIONS "-fno-devirtualize;-fno-devirtualize-speculatively")
 endif()
 add_executable(secret-store-tests SecretStoreTest.cpp ../src/SecretStore.cpp "${secret_store_platform}")
 target_include_directories(secret-store-tests PRIVATE ../src)

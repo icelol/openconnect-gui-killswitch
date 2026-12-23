@@ -64,9 +64,8 @@ QString code(const char* what, unsigned long value)
 
 // ---------------------------------------------------------------- WinRT ABI
 
-// HSTRING is an opaque pointer (hstring.h); declared here under another name
-// so that it clashes with no header.
-using HStr = void*;
+// HSTRING (hstring.h) under another name: SecretStore::WinRtAbi::HStr, declared
+// with the interfaces below.
 
 // IUnknown, unknwn.h.
 const GUID kIidUnknown = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
@@ -108,6 +107,25 @@ const int kVerified = 0;
 const int kDeviceNotPresent = 1;
 const int kNotConfiguredForUser = 2;
 const int kDisabledByPolicy = 3;
+
+} // namespace
+
+// The system's interfaces, declared by hand because MinGW has no WinRT headers.
+//
+// They must NOT be in the unnamed namespace. A class there is known to the
+// compiler in full: it sees that nothing in this file derives from, say,
+// KsVerifierStatics, concludes that no object of that type can exist, and
+// turns every call through such a pointer into unreachable code (GCC at -O2
+// emitted a call to address 0: the interface crashed as soon as the password
+// prompt asked Windows about Windows Hello). With a name that other files could
+// use, the compiler has to assume the object comes from elsewhere, which it
+// does: from Windows. This file is also compiled with -fno-devirtualize, and
+// the build checks the finished program for calls to address 0.
+namespace WinRtAbi {
+
+// HSTRING is an opaque pointer (hstring.h); another name, so that it clashes
+// with no header.
+using HStr = void*;
 
 // IInspectable, inspectable.h: IUnknown, then these three.
 struct KsInspectable : public IUnknown {
@@ -154,6 +172,12 @@ struct KsVerifierStatics : public KsInspectable {
 struct KsVerifierInterop : public KsInspectable {
     virtual HRESULT STDMETHODCALLTYPE RequestVerificationForWindowAsync(HWND window, HStr message, REFIID iid, void** operation) = 0;
 };
+
+} // namespace WinRtAbi
+
+namespace {
+
+using namespace WinRtAbi;
 
 // RoGetActivationFactory (roapi.h), WindowsCreateString and WindowsDeleteString
 // (winstring.h), all three exported by combase.dll.

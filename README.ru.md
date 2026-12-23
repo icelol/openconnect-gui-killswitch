@@ -1,14 +1,14 @@
 # OpenConnect GUI + Kill Switch
 
-**Стабильный релиз 1.4.0 — Windows x64 и macOS Apple Silicon.**
+**Стабильный релиз 1.4.1 — Windows x64 и macOS Apple Silicon.**
 Системный kill switch с отдельными Connect/Disconnect.
 
 | Система | Скачать | Инструкция |
 | --- | --- | --- |
-| Windows x64 | [Установщик EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.0/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.4.0.exe) | [RU](docs/windows.ru.md) · [EN](docs/windows.md) |
-| macOS Apple Silicon, 14.4+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.0/OpenConnect-GUI-KillSwitch-arm64-v1.4.0.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.0/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.4.0.pkg) | [EN/RU](docs/macos-killswitch.md) |
+| Windows x64 | [Установщик EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.1/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.4.1.exe) | [RU](docs/windows.ru.md) · [EN](docs/windows.md) |
+| macOS Apple Silicon, 14.4+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.1/OpenConnect-GUI-KillSwitch-arm64-v1.4.1.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.1/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.4.1.pkg) | [EN/RU](docs/macos-killswitch.md) |
 
-[Все файлы релиза, исходники и SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.4.0).
+[Все файлы релиза, исходники и SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.4.1).
 В Windows закрывать приложение перед обновлением и удалением не нужно: установщик сам закрывает работающее окно и после обновления открывает его снова. Блокировка при обновлении сохраняется.
 
 **Индикатор службы и диагностика.** Индикатор **«Служба»**
