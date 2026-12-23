@@ -3,6 +3,7 @@
 
 #include "Appearance.h"
 #include "Lang.h"
+#include "SavedPassword.h"
 #include "SettingRow.h"
 #include "VpnOptions.h"
 #include "VpnProtocolModel.h"
@@ -107,9 +108,31 @@ ServerSettingsDialog::ServerSettingsDialog(const QString& server, QWidget* paren
     m_username->setMaxLength(1024);
     m_username->setText(m_profile.get_username());
     basics->addWidget(SettingRow::create(t("Login", "Логин"),
-        t("Filled into the sign-in window so you do not type it every time. The password is never saved.",
-          "Подставляется в окно входа, чтобы не вводить каждый раз. Пароль не сохраняется никогда."),
+        t("Sent at sign-in so you do not type it every time. It is remembered by itself after the first successful sign-in.",
+          "Подставляется при входе, чтобы не вводить каждый раз. Запоминается само после первого успешного входа."),
         m_username, true));
+
+    // A remembered password: whether there is one, and the way to forget it.
+    if (SecretStore::available()) {
+        m_forgetPassword = new QPushButton(t("Forget the password", "Забыть пароль"), this);
+        m_forgetPassword->setObjectName("forgetPasswordButton");
+        m_forgetPassword->setAutoDefault(false);
+        connect(m_forgetPassword, &QPushButton::clicked, this, &ServerSettingsDialog::forgetSavedPassword);
+        auto row = SettingRow::create(t("Saved password", "Сохранённый пароль"), SavedPassword::explanation(),
+            m_forgetPassword);
+        row->setObjectName("savedPasswordRow");
+        m_savedPassword = new QLabel(row);
+        m_savedPassword->setObjectName("savedPasswordState");
+        m_savedPassword->setWordWrap(true);
+        // Between the title and the explanation.
+        static_cast<QVBoxLayout*>(row->layout())->insertWidget(1, m_savedPassword);
+        basics->addWidget(row);
+        refreshSavedPassword();
+        // "Save" forgets the password when one of these is changed: the row
+        // says so while the person types, not after the fact.
+        for (auto edit : {m_name, m_gateway, m_username})
+            connect(edit, &QLineEdit::textChanged, this, &ServerSettingsDialog::showSavedPassword);
+    }
 
     m_group = new QLineEdit(this);
     m_group->setObjectName("groupnameEdit");
@@ -212,10 +235,12 @@ ServerSettingsDialog::ServerSettingsDialog(const QString& server, QWidget* paren
          "Сертификат или ключ из файла, свой корневой сертификат (--certificate, --sslkey, --cafile)",
          "The service does not open files chosen by a user. Sign-in is by login and password; servers are checked against the built-in list of trusted authorities.",
          "Служба не открывает файлы, выбранные пользователем. Вход — по логину и паролю; серверы проверяются по встроенному списку доверенных центров."},
-        {"Saved password and one-time-code generator (--passwd-on-stdin, --token-mode)",
-         "Сохранённый пароль и генератор одноразовых кодов (--passwd-on-stdin, --token-mode)",
-         "The application stores no secrets. The password and the one-time code are typed at each sign-in.",
-         "Приложение не хранит секреты. Пароль и одноразовый код вводятся при каждом входе."},
+        {"Password in the settings and one-time-code generator (--passwd-on-stdin, --token-mode)",
+         "Пароль в настройках и генератор одноразовых кодов (--passwd-on-stdin, --token-mode)",
+         "The settings hold no secrets. A password can be remembered only in the password store of the system, "
+         "if this computer has one: tick \"Remember the password\" at sign-in. A one-time code is typed every time.",
+         "В настройках нет секретов. Пароль можно запомнить только в системном хранилище паролей, если оно есть "
+         "на этом компьютере: отметьте «Запомнить пароль» при входе. Одноразовый код вводится каждый раз."},
         {"Proxy (--proxy)", "Прокси (--proxy)",
          "The block lets the computer talk only to the VPN server's own address, so a connection through a proxy cannot pass.",
          "Блокировка разрешает компьютеру соединяться только с адресом самого VPN-сервера, поэтому соединение через прокси не пройдёт."},
@@ -326,6 +351,47 @@ QString ServerSettingsDialog::profileName() const
     return m_profile.get_label();
 }
 
+// What is stored belongs to the server as it was saved, not to what is being
+// typed in this window.
+void ServerSettingsDialog::refreshSavedPassword()
+{
+    if (!m_savedPassword) return;
+    const auto entry = SavedPassword::ofProfile(m_originalName);
+    m_passwordStored = SavedPassword::stored(entry);
+    m_savedLogin = entry.username;
+    showSavedPassword();
+}
+
+bool ServerSettingsDialog::identityEdited(const QString& savedLogin) const
+{
+    return m_name->text().trimmed() != m_originalName
+        || m_gateway->text().trimmed() != m_profile.get_server_gateway().trimmed()
+        || m_username->text() != savedLogin;
+}
+
+// The row, from what refreshSavedPassword() found and what the fields say now.
+// The store is not asked again for every letter typed.
+void ServerSettingsDialog::showSavedPassword()
+{
+    if (!m_savedPassword) return;
+    if (!m_passwordStored)
+        m_savedPassword->setText(t("Not saved. To save it, tick “Remember the password” when you sign in.",
+            "Не сохранён. Чтобы сохранить, отметьте «Запомнить пароль» при входе."));
+    else if (identityEdited(m_savedLogin))
+        m_savedPassword->setText(t("Saved for the login “%1”. It will be forgotten when you save: the name, the address or the login was changed.",
+            "Сохранён для логина «%1». При сохранении будет забыт: изменены название, адрес или логин.").arg(m_savedLogin));
+    else
+        m_savedPassword->setText(t("Saved for the login “%1”.", "Сохранён для логина «%1».").arg(m_savedLogin));
+    m_forgetPassword->setEnabled(m_passwordStored);
+}
+
+// At once, not with "Save": forgetting is not something to undo by "Cancel".
+void ServerSettingsDialog::forgetSavedPassword()
+{
+    SavedPassword::forget(SavedPassword::ofProfile(m_originalName));
+    refreshSavedPassword();
+}
+
 void ServerSettingsDialog::save()
 {
     const auto name = m_name->text().trimmed();
@@ -346,6 +412,17 @@ void ServerSettingsDialog::save()
             QMessageBox::information(this, windowTitle(),
                 t("A server with this name already exists.", "Сервер с таким названием уже есть."));
             return;
+        }
+    }
+
+    // A remembered password belongs to the server as it was: its name, its
+    // address and its login. When any of them changes, the password is
+    // forgotten rather than carried over to what may be another server.
+    if (!m_originalName.isEmpty()) {
+        const auto entry = SavedPassword::ofProfile(m_originalName);
+        if (identityEdited(entry.username)) {
+            SavedPassword::forget(entry);
+            StoredServer::set_password_remembered(m_originalName, false); // also when the old address cannot be read
         }
     }
 

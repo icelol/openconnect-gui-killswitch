@@ -13,6 +13,8 @@
         <file>images/network-disconnected.png</file>
         <file>images/+mac/network-connected.png</file>
         <file>images/+mac/network-disconnected.png</file>
+        <file>images/network-blocked.png</file>
+        <file>images/+mac/network-blocked.png</file>
         <file>images/profiles.png</file>
         <file>images/text-new.png</file>
         <file>Resources/mono_lock.png</file>

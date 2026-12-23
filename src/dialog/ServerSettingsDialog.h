@@ -3,9 +3,11 @@
 // under it; the OpenConnect ones are generated from the table in VpnOptions.h,
 // which is also what the privileged service checks them against.
 //
-// The window has no field for a file, a script, a saved password or a token:
-// the service accepts none of them, so nothing here can collect a secret that
-// would then sit unused in the profile.
+// The window has no field for a file, a script, a password or a token: the
+// service accepts none of them, so nothing here can collect a secret that
+// would then sit unused in the profile. A password the user asked to remember
+// is kept by the system store (SecretStore.h), not by the profile; this window
+// only says whether there is one and lets the user forget it.
 #pragma once
 
 #include "server_storage.h"
@@ -15,7 +17,9 @@
 
 class QCheckBox;
 class QComboBox;
+class QLabel;
 class QLineEdit;
+class QPushButton;
 class QSpinBox;
 class QTabWidget;
 class QVBoxLayout;
@@ -35,6 +39,12 @@ public slots:
 private:
     QVBoxLayout* addPage(QTabWidget* tabs, const QString& title);
     void addOptions(QVBoxLayout* page, const char* section);
+    void refreshSavedPassword();
+    void showSavedPassword();
+    void forgetSavedPassword();
+    // Do the fields differ from the saved server in what a remembered
+    // password belongs to: the name, the address or the login?
+    bool identityEdited(const QString& savedLogin) const;
 
     StoredServer m_profile;
     QString m_originalName;
@@ -42,6 +52,10 @@ private:
     QLineEdit* m_gateway;
     QLineEdit* m_username;
     QLineEdit* m_group;
+    QLabel* m_savedPassword = nullptr;      // null when this computer has no store
+    QPushButton* m_forgetPassword = nullptr;
+    bool m_passwordStored = false;          // as refreshSavedPassword() found it
+    QString m_savedLogin;                   // the login the saved server has
     QComboBox* m_protocol;
     QCheckBox* m_minimize;
     QCheckBox* m_disableUdp;

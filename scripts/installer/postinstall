@@ -62,22 +62,25 @@ stage=service-configuration
 /bin/chmod 600 "$support/service.json"
 /usr/sbin/chown root:wheel "$support/service.json"
 
-# A list of servers placed next to the package becomes the default list for
-# the users of this Mac, so nobody has to type the address of the VPN. It
-# holds addresses, no secrets, and the interface checks every entry again.
+# A list of servers becomes the default list for the users of this Mac, so
+# nobody has to type the address of the VPN. It holds addresses, no secrets,
+# and the interface checks every entry again. A list placed next to the package
+# is used first; a package built with a preset (docs/macos-killswitch.md)
+# carries one among these scripts, used when there is none next to it.
 # Installation never fails because of this file.
 stage=default-servers
 package_dir=$(/usr/bin/dirname "${PACKAGE_PATH:-${1:-/nonexistent/package}}")
-servers="$package_dir/default-servers.json"
-if [ -f "$servers" ] && [ ! -L "$servers" ]; then
+script_dir=$(CDPATH= cd -- "$(/usr/bin/dirname -- "$0")" && pwd)
+for servers in "$package_dir/default-servers.json" "$script_dir/default-servers.json"; do
+    if [ ! -f "$servers" ] || [ -L "$servers" ]; then continue; fi
     servers_size=$(/usr/bin/wc -c < "$servers" | /usr/bin/tr -d ' ')
     if [ "$servers_size" -gt 0 ] && [ "$servers_size" -le 65536 ]; then
         /usr/bin/install -m 644 -o root -g wheel "$servers" "$support/default-servers.json" \
             || printf '%s\n' 'WARNING: the list of default servers could not be installed.' >&2
-    else
-        printf '%s\n' 'WARNING: default-servers.json is empty or larger than 64 KB; ignored.' >&2
+        break
     fi
-fi
+    printf '%s\n' 'WARNING: default-servers.json is empty or larger than 64 KB; ignored.' >&2
+done
 
 # v5 ran the GUI as root. Move only this application's preferences, without
 # printing credentials. Newer profile values take precedence.
@@ -86,7 +89,11 @@ run_step preferences-migration "$binary" --migrate-preferences "$desktop_uid"
 /bin/rm -f /Library/LaunchDaemons/net.openconnect-vpn.killswitch.boot.plist
 # Bootstrap the standard root hook only when PF is empty, as in earlier builds.
 # A restore failure must leave OFF controls available instead of aborting install.
-if ! run_step firewall-restoration "$binary" --boot-guard; then
+# --installer: a saved ON that has no gateway address and is not loaded now is
+# recorded as OFF instead of being installed (the line OPENCONNECT_KILLSWITCH_LEFT_OFF
+# in the install log says so); a loaded block or a saved ON with addresses is
+# restored exactly as at boot.
+if ! run_step firewall-restoration "$binary" --boot-guard --installer; then
     printf '%s\n' 'Firewall restoration needs attention; continuing to start authenticated OFF controls.' >&2
 fi
 run_step service-bootstrap /bin/launchctl bootstrap system "$daemon"

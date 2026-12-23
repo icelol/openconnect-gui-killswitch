@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "WindowsSystemService.h"
 #include "NetworkGuard.h"
+#include "WindowsInterfaceQuit.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -500,6 +501,29 @@ int WindowsSystemService::checkInterfaceClosed()
         }
     } while (Process32NextW(snapshot.value, &process));
     return GetLastError() == ERROR_NO_MORE_FILES ? 0 : 1;
+}
+
+void* WindowsSystemService::interfaceQuitEvent()
+{
+    // Only SYSTEM and administrators may signal it: the installer always runs
+    // with administrator rights, also when another account started it. The
+    // interface itself only waits on the handle it gets here.
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)",
+            SDDL_REVISION_1, &descriptor, nullptr))
+        return nullptr;
+    SECURITY_ATTRIBUTES attributes{ sizeof(attributes), descriptor, FALSE };
+    const auto name = QString::fromWCharArray(OCGUI_INTERFACE_QUIT_EVENT_PREFIX) + QString::number(GetCurrentProcessId());
+    SetLastError(NO_ERROR);
+    HANDLE event = CreateEventW(&attributes, FALSE, FALSE, reinterpret_cast<LPCWSTR>(name.utf16()));
+    const bool foreign = event && GetLastError() == ERROR_ALREADY_EXISTS;
+    LocalFree(descriptor);
+    if (foreign) {
+        // Somebody else made an event of this name first: it is not ours to trust.
+        CloseHandle(event);
+        return nullptr;
+    }
+    return event;
 }
 
 int WindowsSystemService::install()

@@ -31,7 +31,9 @@ def run(*args, timeout=35):
 
 if '--watchdog' in sys.argv:
     marker = pathlib.Path(sys.argv[-1])
-    for _ in range(180):
+    # The marker is written as soon as the test has removed the block for good
+    # (or has failed); the updates and removals in between take a few minutes.
+    for _ in range(600):
         if marker.exists(): sys.exit(0)
         time.sleep(1)
     subprocess.run([str(runtime), '--recover-killswitch'], timeout=45)
@@ -44,6 +46,10 @@ kernel.PeekNamedPipe.argtypes = [wintypes.HANDLE,ctypes.c_void_p,wintypes.DWORD,
 kernel.ReadFile.argtypes = [wintypes.HANDLE,ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD),ctypes.c_void_p]
 kernel.WriteFile.argtypes = kernel.ReadFile.argtypes
 kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel.OpenEventW.argtypes = [wintypes.DWORD,wintypes.BOOL,wintypes.LPCWSTR]
+kernel.OpenEventW.restype = wintypes.HANDLE
+ntdll = ctypes.WinDLL('ntdll')
+ntdll.NtSuspendProcess.argtypes = [wintypes.HANDLE]
 
 advapi = ctypes.WinDLL('advapi32', use_last_error=True)
 advapi.GetSecurityInfo.argtypes = [wintypes.HANDLE,ctypes.c_int,wintypes.DWORD,ctypes.c_void_p,ctypes.c_void_p,
@@ -132,8 +138,48 @@ def udp_dns():
             return peer==('1.1.1.1',53) and reply[:2]==question[:2] and len(reply)>=12
     except OSError:return False
 
-installer=next((root/'dist').glob('*Setup-windows-x64-*.exe'))
-report={'platform':sys.getwindowsversion().build,'version':(root/'VERSION').read_text().strip(),
+version=(root/'VERSION').read_text().strip()
+# The normal installer by its exact name: installers built with a preset
+# (...-v<version>-<preset>.exe) lie next to it and are tried at the end.
+installer=root/'dist'/('OpenConnect-GUI-KillSwitch-Setup-windows-x64-v'+version+'.exe')
+assert installer.is_file(),'Missing installer: '+installer.name
+preset_installers=sorted((root/'dist').glob('OpenConnect-GUI-KillSwitch-Setup-windows-x64-v'+version+'-*.exe'))
+# The installer and the uninstaller close a running interface with this program.
+closer=runtime.parent/'close-interface.exe'
+server_list=runtime.parent/'default-servers.json'
+# Run the installed GUI with only its packaged runtime, not MSYS2's PATH.
+clean={**os.environ,'PATH':str(pathlib.Path(os.environ['SystemRoot'])/'System32')}
+
+def start_interface():
+    """Starts the installed interface and waits until the installer can ask it to leave."""
+    process=subprocess.Popen([str(runtime)],env=clean)
+    deadline=time.monotonic()+30
+    while True:
+        assert process.poll() is None,'Installed GUI exited at startup'
+        event=kernel.OpenEventW(0x00100000,False,'Global\\OpenConnectKillSwitch-interface-quit-'+str(process.pid))
+        if event:
+            kernel.CloseHandle(event);return process
+        assert time.monotonic()<deadline,'The interface did not offer its quit event: '+str(ctypes.get_last_error())
+        time.sleep(.2)
+
+def uninstall(timeout=120):
+    # Run a byte-identical copy outside the installation directory, as NSIS
+    # normally does, so the uninstaller can remove its original executable too.
+    copy=root/'build/uninstall-check.exe'
+    shutil.copy2(runtime.parent/'Uninstall.exe',copy)
+    # NSIS requires _?= to be the final UNQUOTED command-line tail, including
+    # spaces. list2cmdline would quote it and make NSIS spawn a background copy.
+    # UCRT Python may stringify paths with '/'; NSIS validates drive roots as
+    # C:\\, so the _?= argument must use native backslashes.
+    command='"'+str(copy).replace('/','\\')+'" /S _?='+str(runtime.parent).replace('/','\\')
+    removed=subprocess.run(command,capture_output=True,text=True,errors='replace',timeout=timeout)
+    assert removed.returncode==0,'Uninstaller failed ('+str(removed.returncode)+'): '+removed.stderr[-2000:]
+    assert not data.exists(),'Uninstall left service data'
+    assert not runtime.parent.exists(),'Uninstall left installed runtime files'
+    service=subprocess.run(['sc.exe','query','OpenConnectKillSwitch'],capture_output=True,text=True,errors='replace',timeout=10)
+    assert service.returncode==1060,'Uninstall left its Windows service: '+service.stdout
+
+report={'platform':sys.getwindowsversion().build,'version':version,
         'commit':os.environ['GITHUB_SHA'],
         'ci_run':'https://github.com/'+os.environ['GITHUB_REPOSITORY']+'/actions/runs/'+os.environ['GITHUB_RUN_ID']}
 marker=root/'dist/windows-watchdog-finished'
@@ -147,6 +193,8 @@ try:
     assert state['service']['version']==report['version']
     report['control_pipe_access']=assert_control_pipe_is_closed_to_others(state)
     report['installation_and_authenticated_status']='passed'
+    assert not server_list.exists(),'The normal installer installed a list of servers'
+    report['normal_installer_carries_no_server_list']='passed'
     pipe.request('firewall',{'enabled':'yes'},error=True)
     pipe.request('connect',{'gateway':'https://vpn.example.net','script':'untrusted.cmd'},error=True)
     # Per-server OpenConnect settings are checked against a fixed table.
@@ -154,8 +202,6 @@ try:
     pipe.request('connect',{'gateway':'https://vpn.example.net','options':{'mtu':'1300'}},error=True)
     pipe.request('connect',{'gateway':'https://vpn.example.net','options':{'useragent':'x" & calc'}},error=True)
     report['invalid_ipc_requests']='rejected'
-    # Run the installed GUI with only its packaged runtime, not MSYS2's PATH.
-    clean={**os.environ,'PATH':str(pathlib.Path(os.environ['SystemRoot'])/'System32')}
     gui=subprocess.Popen([str(runtime)],env=clean)
     time.sleep(3);assert gui.poll() is None,'Installed GUI exited at startup'
     gui.terminate();gui.wait(10);gui=None
@@ -261,18 +307,43 @@ try:
     # Instances the service creates later, and a restarted service, keep the narrow list.
     assert_control_pipe_is_closed_to_others(restarted)
     report['service_restart_preserves_on']='passed'
-    # An open GUI locks its EXE/DLLs. Refuse an update before stopping the
-    # service, preserving the current PID, protection and installed files.
+    # The program that closes a running interface for the installer. It acts
+    # only on the interface installed next to it, and never on the service,
+    # which is the same executable.
     service_pid=pipe.request('status')['service']['pid']
-    gui=subprocess.Popen([str(runtime)],env=clean)
-    time.sleep(3);assert gui.poll() is None
-    guarded=subprocess.run([str(installer),'/S'],capture_output=True,text=True,errors='replace',timeout=45)
-    assert guarded.returncode!=0,'Update accepted a running interface'
+    idle=subprocess.run([str(closer),str(runtime)],capture_output=True,text=True,errors='replace',timeout=60)
+    assert idle.returncode==0,'No interface was running: '+str(idle.returncode)+' '+idle.stdout
+    foreign_program=subprocess.run([str(closer),str(pathlib.Path(os.environ['SystemRoot'])/'System32/notepad.exe')],
+        capture_output=True,text=True,errors='replace',timeout=60)
+    assert foreign_program.returncode==2,'The closing program accepted another program: '+foreign_program.stdout
+    gui=start_interface()
+    closed=subprocess.run([str(closer),str(runtime)],capture_output=True,text=True,errors='replace',timeout=60)
+    assert closed.returncode in (10,11) and 'found=1 left-on-request=1 ended=0' in closed.stdout,str(closed.returncode)+' '+closed.stdout
+    assert gui.wait(10)==0,'The interface did not leave by itself: '+str(gui.returncode)
+    gui=None
+    assert pipe.settled(True)['service']['pid']==service_pid and not external(),'Closing the interface touched the service or the block'
+    report['close_interface_on_request']='interface left by itself; service and ON untouched'
+    # An open GUI locks its EXE/DLLs. The installer closes it itself and goes
+    # on: the interface leaves on request (exit code 0, not ended by force), no
+    # question is asked, and the block and the saved ON stay as they were.
+    gui=start_interface()
+    pipe.close();pipe=None
+    run(installer,'/S',timeout=150)
+    assert gui.wait(10)==0,'The update ended the interface by force instead of asking it: '+str(gui.returncode)
+    gui=None
     run(runtime,'--service-ready')
-    assert pipe.settled(True)['service']['pid']==service_pid
-    assert not external() and gui.poll() is None
-    report['upgrade_with_open_gui']='refused before stopping service; ON retained'
-    gui.terminate();gui.wait(10);gui=None
+    pipe=Pipe();pipe.settled(True);assert not external()
+    report['upgrade_with_open_gui']='interface closed by the installer; upgraded; ON retained'
+    # Kept now: a run that passes removes the program folder, and this log with
+    # it, before the copy in `finally`. What the installer did to the open
+    # interface (closed it, opened it again) is recorded only there.
+    if (runtime.parent/'installer.log').exists():shutil.copy2(runtime.parent/'installer.log',root/'dist/windows-installer.log')
+    # Where the runner has a desktop shell the installer opens the interface
+    # again; close whatever it opened before the next steps.
+    reopened=subprocess.run([str(closer),str(runtime)],capture_output=True,text=True,errors='replace',timeout=60)
+    assert reopened.returncode in (0,10,11),str(reopened.returncode)+' '+reopened.stdout
+    report['interface_reopened_after_upgrade']='yes' if reopened.returncode else 'no (see windows-installer.log)'
+    assert pipe.settled(True) and not external()
     # Execute the actual installer again with ON, retaining blocking and intent.
     pipe.close();pipe=None
     run(installer,'/S',timeout=90)
@@ -290,37 +361,39 @@ try:
     pipe.request('firewall',{'enabled':True,'gateway':''});pipe.settled(True)
     assert not external()
     pipe.close();pipe=None
-    # Run a byte-identical copy outside the installation directory, as NSIS
-    # normally does, so the uninstaller can remove its original executable too.
-    uninstall=root/'build/uninstall-check.exe'
-    shutil.copy2(runtime.parent/'Uninstall.exe',uninstall)
-    # NSIS requires _?= to be the final UNQUOTED command-line tail, including
-    # spaces. list2cmdline would quote it and make NSIS spawn a background copy.
-    # UCRT Python may stringify paths with '/'; NSIS validates drive roots as
-    # C:\\, so the _?= argument must use native backslashes.
-    command='"'+str(uninstall).replace('/','\\')+'" /S _?='+str(runtime.parent).replace('/','\\')
-    # Removal with a running GUI must leave the service and ON policy intact.
-    gui=subprocess.Popen([str(runtime)],env=clean)
-    time.sleep(3);assert gui.poll() is None
-    guarded=subprocess.run(command,capture_output=True,text=True,errors='replace',timeout=45)
-    assert guarded.returncode!=0,'Removal accepted a running interface'
-    run(runtime,'--service-ready')
-    pipe=Pipe();pipe.settled(True)
-    assert not external() and gui.poll() is None
-    pipe.close();pipe=None
-    report['uninstall_with_open_gui']='refused before stopping service; ON retained'
-    gui.terminate();gui.wait(10);gui=None
-    removed=subprocess.run(command,capture_output=True,text=True,errors='replace',timeout=60)
-    assert removed.returncode==0,'Uninstaller failed ('+str(removed.returncode)+'): '+removed.stderr[-2000:]
-    assert not data.exists(),'Uninstall left service data'
-    assert not runtime.parent.exists(),'Uninstall left installed runtime files'
-    service=subprocess.run(['sc.exe','query','OpenConnectKillSwitch'],capture_output=True,text=True,errors='replace',timeout=10)
-    assert service.returncode==1060,'Uninstall left its Windows service: '+service.stdout
+    # Removal with a running interface that does not answer (suspended here; a
+    # hung one, or a version older than the request, behaves the same): the
+    # uninstaller asks, waits a bounded time, ends it and goes on.
+    gui=start_interface()
+    assert ntdll.NtSuspendProcess(int(gui._handle))==0,'Cannot suspend the interface'
+    uninstall()
+    assert gui.wait(10)==1,'The suspended interface was not ended by the uninstaller: '+str(gui.returncode)
+    gui=None
+    report['uninstall_with_open_gui']='unresponsive interface ended by the uninstaller; removed'
     assert external(),'Uninstall did not leave network available'
     run('powershell.exe','-NoProfile','-NonInteractive','-Command',
         "if (!(Get-NetFirewallRule -Name '"+foreign+"' -ErrorAction Stop)) { exit 1 }")
     report['unrelated_firewall_rule']='retained'
     report['uninstall_and_recovery']='passed'
+    marker.write_text('network restored')
+    # An installer built with a preset installs the list of servers it carries;
+    # a list placed next to the installer is used instead of it.
+    for preset_installer in preset_installers:
+        preset=preset_installer.stem.rsplit('-v'+version+'-',1)[1]
+        carried=(root/'presets'/preset/'default-servers.json').read_bytes()
+        run(preset_installer,'/S',timeout=150)
+        run(runtime,'--service-ready')
+        assert server_list.read_bytes()==carried,'The preset installer did not install its list of servers'
+        beside=root/'build/preset-check'
+        shutil.rmtree(beside,ignore_errors=True);beside.mkdir(parents=True)
+        shutil.copy2(preset_installer,beside/preset_installer.name)
+        other=b'{"servers":[{"name":"Beside","gateway":"vpn.example.net"}]}'
+        (beside/'default-servers.json').write_bytes(other)
+        run(beside/preset_installer.name,'/S',timeout=150)
+        assert server_list.read_bytes()==other,'A list next to the installer did not win over the carried one'
+        uninstall()
+        assert external(),'Removing the preset installation did not leave network available'
+        report.setdefault('preset_installers',{})[preset]='carried list installed; a list next to the installer wins'
     report['complete']=True
     marker.write_text('complete')
 except BaseException:

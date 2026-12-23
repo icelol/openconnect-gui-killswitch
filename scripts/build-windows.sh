@@ -14,12 +14,29 @@ if [ -d "$stage" ]; then rm -rf "$stage"; fi
 mkdir -p "$stage" "$project_dir/dist"
 cp build/bin/openconnect-gui.exe "$stage/"
 cp build/external/vpnc-script.js "$stage/"
+# The installer and the uninstaller close a running interface with this small
+# program before they touch the service. It is built without the Qt runtime:
+# an update runs it while the files of the installed version are still in use.
+g++ -std=c++17 -O2 -s -Wall -Wextra -municode -static -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
+    -I src nsis/close-interface.cpp -o "$stage/close-interface.exe" -ladvapi32 -luser32
 python3 scripts/package-windows.py "$stage"
 if command -v windeployqt6 >/dev/null 2>&1;then deploy=windeployqt6;else deploy=windeployqt;fi
 "$deploy" --release --no-translations --no-opengl-sw --compiler-runtime --dir "$stage" "$stage/openconnect-gui.exe"
 python3 scripts/package-windows.py "$stage" --dependencies
-makensis -DVERSION="$(cat VERSION)" -DSTAGE="$(cygpath -w "$stage")" \
-    -DOUTFILE="$(cygpath -w "$project_dir/dist/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v$(cat VERSION).exe")" nsis/windows-killswitch.nsi
+version=$(cat VERSION)
+installer="$project_dir/dist/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v$version"
+# Nothing a preset adds may be in the files of the normal installer.
+python3 scripts/preset-builds.py check-clean "$stage"
+makensis -DVERSION="$version" -DSTAGE="$(cygpath -w "$stage")" \
+    -DOUTFILE="$(cygpath -w "$installer.exe")" nsis/windows-killswitch.nsi
+python3 scripts/preset-builds.py check-clean "$installer.exe"
+# One more installer for every presets/<name>/default-servers.json: the same
+# files, with that list of servers inside (docs/windows.md, "Presets").
+for preset in $(python3 scripts/preset-builds.py list); do
+    makensis -DVERSION="$version" -DSTAGE="$(cygpath -w "$stage")" \
+        -DPRESET_SERVERS="$(cygpath -w "$(python3 scripts/preset-builds.py file "$preset")")" \
+        -DOUTFILE="$(cygpath -w "$installer-$preset.exe")" nsis/windows-killswitch.nsi
+done
 python3 scripts/verify-windows-package.py "$stage"
 python3 scripts/package-openconnect-source.py
 python3 - <<'PY'

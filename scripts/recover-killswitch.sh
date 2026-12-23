@@ -56,7 +56,10 @@ boot_saved=true
 if [ -d "$support" ]; then
     # Explicit recovery needs neither a valid previous JSON document nor DNS.
     # Keep malformed metadata for diagnosis, then atomically persist minimal OFF.
-    if [ -f "$boot" ] && ! /usr/bin/plutil -lint "$boot" >/dev/null 2>&1; then
+    # "plutil -lint" accepts property lists only and reported every JSON file
+    # as damaged. Converting with the output discarded parses JSON and leaves
+    # the file alone; only a file that is not valid JSON is set aside.
+    if [ -f "$boot" ] && ! /usr/bin/plutil -convert json -o /dev/null -- "$boot" >/dev/null 2>&1; then
         quarantine "$boot" || boot_saved=false
     fi
     if temporary=$(/usr/bin/mktemp "$support/.boot-off.XXXXXX"); then

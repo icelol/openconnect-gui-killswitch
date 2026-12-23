@@ -8,11 +8,11 @@ the destination computer. The application supports OpenConnect protocols; it doe
 not import OpenVPN `.ovpn` or WireGuard profiles.
 
 1. Download the Windows x64 setup EXE from the project's Releases page.
-2. Run it and approve the Windows administrator prompt. Close the old GUI before
-   updating. If an interface is still running, setup stops before changing the
-   service or its protection and asks you to close it. The protected service is
-   installed in Program Files and starts with
-   Windows. Opening the GUI at login is a separate installer option.
+2. Run it and approve the Windows administrator prompt. There is no need to
+   close an open client window: setup closes it and opens it again after the
+   update. The block and its saved state are not changed by that. The protected
+   service is installed in Program Files and starts with Windows. Opening the
+   GUI at login is a separate installer option.
 3. Add your own gateway and select its matching protocol. For Cisco AnyConnect or
    ocserv choose **Cisco AnyConnect or OpenConnect**. Username/password input is
    requested during connection.
@@ -52,11 +52,24 @@ Recovery stops this service, removes this project's WFP filters and starts the
 service again with OFF saved. It preserves application profiles and other
 applications' firewall policies. It does not globally reset Windows Firewall.
 
-Close the interface, then remove the application using Windows **Installed apps**,
-or the **Remove** entry
+Remove the application using Windows **Installed apps**, or the **Remove** entry
 in its Start menu folder. Removal confirms that its own filtering is cleared
-before deleting the runtime and protected service state. If the interface is
-still open, removal stops before changing the service or its protection.
+before deleting the runtime and protected service state. An open client window
+is closed by the removal itself. If it cannot be closed, removal stops before
+changing the service or its protection.
+
+How setup closes the window: a small program, `close-interface.exe`, asks the
+running client to leave, waits up to 10 seconds and ends what has not left. It
+acts only on the `openconnect-gui.exe` in its own folder and never on the
+service. A client of version 1.4 or later leaves by itself: no question about
+the block, no Disconnect command and no change to the block. A client older than
+1.4 is ended at once. After an update the window is opened again for the user of
+the desktop, without administrator rights. If setup was started under another
+administrator account, the window is not opened: open it from the Start menu.
+
+Output of system commands (`icacls`, service installation) goes to
+`installer.log` in the program folder. The setup window shows only its own
+lines, in the language of the system: English or Russian.
 
 ## Build
 
@@ -74,11 +87,32 @@ NSIS setup EXE with SHA-256 files. The corresponding modified LGPL source is
 distributed alongside the installer. `DEPENDENCIES.json` records package versions
 and the hashes of bundled native files.
 
+### Builds with a preset list of servers
+
+Every folder `presets/<name>/` holding a `default-servers.json` gives one more
+installer: `OpenConnect-GUI-KillSwitch-Setup-windows-x64-v<version>-<name>.exe`.
+It installs the same files plus that list of servers, so no file has to be put
+next to the installer. If a `default-servers.json` does lie next to the
+installer, that one is used.
+
+- The list has the format of [default-servers.example.json](default-servers.example.json):
+  a name, an address and connection settings. The format has no user name and
+  no password.
+- The folder name is lower-case letters, digits and hyphens.
+- The build stops if the client itself would not accept the list.
+- No address from `presets/` gets into the normal installer: the build checks
+  the staged files and stops on a match.
+- Without a `presets/` folder only the normal installer is built.
+
+`scripts/preset-builds.py` reads the lists and makes the checks. The macOS disk
+image (DMG) named `…-<name>` is built the same way; its package is inside it.
+
 `tests/windows_smoke.py` is reserved for a **disposable Windows GitHub Actions
 runner**. It deliberately changes that runner's network policy and refuses to run
 on a normal endpoint. It exercises the installed EXE, authenticated service status,
 invalid IPC, existing/new traffic, ON/OFF, an actual local TLS/CSTP/Wintun packet
-path, restart, upgrade, recovery and removal. Its generated test CA exists only in
+path, restart, upgrade and removal with an open client window, recovery, and the
+installers built with a preset. Its generated test CA exists only in
 the runner's installed copy and is removed after the test; it is never shipped.
 
 The hosted Windows Server 2022 check does not replace endpoint QA on Windows 10/11:

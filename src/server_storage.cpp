@@ -22,6 +22,7 @@
 #include "common.h"
 #include "VpnOptions.h"
 #include <OcSettings.h>
+#include <QUrl>
 #include <cstdio>
 
 StoredServer::~StoredServer(void)
@@ -589,4 +590,43 @@ void StoredServer::set_service_options(const QJsonObject& options)
     m_options.clear();
     for (auto it = options.begin(); it != options.end(); ++it)
         set_option(it.key(), it.value().toVariant());
+}
+
+bool StoredServer::remember_username(const QString& label, const QString& username)
+{
+    if (label.isEmpty() || username.isEmpty() || username.size() > 1024) return false;
+    OcSettings settings;
+    settings.beginGroup(PREFIX + label);
+    // Only a saved server has a place for it.
+    if (settings.value("server").toString().isEmpty()) return false;
+    if (settings.value("username").toString() != username) settings.setValue("username", username);
+    return true;
+}
+
+bool StoredServer::password_remembered(const QString& label)
+{
+    if (label.isEmpty()) return false;
+    OcSettings settings;
+    return settings.value(PREFIX + label + QStringLiteral("/password-remembered"), false).toBool();
+}
+
+void StoredServer::set_password_remembered(const QString& label, bool remembered)
+{
+    if (label.isEmpty()) return;
+    OcSettings settings;
+    const QString key = PREFIX + label + QStringLiteral("/password-remembered");
+    if (!remembered) settings.remove(key);
+    else if (!settings.value(PREFIX + label + QStringLiteral("/server")).toString().isEmpty()) settings.setValue(key, true);
+}
+
+bool StoredServer::gateway_endpoint(const QString& gateway, QString* host, int* port)
+{
+    const QString text = gateway.trimmed();
+    if (text.isEmpty()) return false;
+    // The same reading of the address as the one a Connect sends to the service.
+    const QUrl url(text.contains(QLatin1String("https://"), Qt::CaseInsensitive) ? text : QStringLiteral("https://") + text);
+    if (!url.isValid() || url.host().isEmpty()) return false;
+    if (host) *host = url.host().toLower();
+    if (port) *port = url.port(443);
+    return true;
 }

@@ -1,15 +1,15 @@
 # OpenConnect GUI + Kill Switch
 
-**Стабильный релиз 1.3.2 — Windows x64 и macOS Apple Silicon.**
+**Стабильный релиз 1.4.0 — Windows x64 и macOS Apple Silicon.**
 Системный kill switch с отдельными Connect/Disconnect.
 
 | Система | Скачать | Инструкция |
 | --- | --- | --- |
-| Windows x64 | [Установщик EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.2/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.3.2.exe) | [RU](docs/windows.ru.md) · [EN](docs/windows.md) |
-| macOS Apple Silicon, 14.4+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.2/OpenConnect-GUI-KillSwitch-arm64-v1.3.2.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.2/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.3.2.pkg) | [EN/RU](docs/macos-killswitch.md) |
+| Windows x64 | [Установщик EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.0/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.4.0.exe) | [RU](docs/windows.ru.md) · [EN](docs/windows.md) |
+| macOS Apple Silicon, 14.4+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.0/OpenConnect-GUI-KillSwitch-arm64-v1.4.0.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.0/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.4.0.pkg) | [EN/RU](docs/macos-killswitch.md) |
 
-[Все файлы релиза, исходники и SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.3.2).
-Перед обновлением или удалением в Windows выберите **Quit** в меню значка в трее: крестик окна может только свернуть программу.
+[Все файлы релиза, исходники и SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.4.0).
+В Windows закрывать приложение перед обновлением и удалением не нужно: установщик сам закрывает работающее окно и после обновления открывает его снова. Блокировка при обновлении сохраняется.
 
 **Индикатор службы и диагностика.** Индикатор **«Служба»**
 проверяет ответ каждые 2 секунды и показывает версию и задержку. Состояние
@@ -72,6 +72,7 @@ PF может оставаться включённым для других пр
 - У каждой настройки сервера и приложения есть пояснение простыми словами; настройки OpenConnect
   (TCP keepalive, MTU, проверка связи, сжатие, данные о клиенте, параметры шифрования) —
   в **«Сервер → Настройки сервера»**.
+- Логин запоминается после успешного входа; пароль VPN можно сохранить в системном хранилище, и читается он только после подтверждения, что за компьютером вы ([подробнее](docs/password-storage.ru.md)).
 - Интерфейс на русском и английском, по языку системы.
 
 OpenConnect работает с SSL VPN. Для OpenVPN `.ovpn` и WireGuard нужны другие

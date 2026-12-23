@@ -23,6 +23,11 @@ bool stopping();
 int install();
 int stop();
 int checkInterfaceClosed();
+// The event through which the installer asks this running interface to leave
+// (see WindowsInterfaceQuit.h). Null when it could not be created; the
+// installer then ends the process instead. The handle lives as long as the
+// process and is returned as a plain pointer to keep <windows.h> out of callers.
+void* interfaceQuitEvent();
 int uninstall();
 int recover();
 void hardenLibrarySearch();

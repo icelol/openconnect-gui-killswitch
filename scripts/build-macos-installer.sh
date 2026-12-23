@@ -2,8 +2,12 @@
 set -eu
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 release_version=$(cat "$project_dir/VERSION")
-app=${1:?Usage: build-macos-installer.sh /path/to/OpenConnect-GUI-KillSwitch.app}
-dist_dir="$project_dir/dist"
+app=${1:?Usage: build-macos-installer.sh /path/to/OpenConnect-GUI-KillSwitch.app [preset]}
+# With a preset name (a directory of presets/ holding a default-servers.json)
+# the package is the same, named "...-<preset>.pkg", and carries that list of
+# servers among its scripts; postinstall installs it.
+preset=${2:-}
+dist_dir=${OCGUI_DIST_DIR:-"$project_dir/dist"}
 mkdir -p "$dist_dir"
 stage=$(mktemp -d "$dist_dir/pkg-stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT HUP INT TERM
@@ -34,6 +38,10 @@ cp -X "$project_dir/README.ru.md" "$support/README.ru.md"
 cp -X "$project_dir/VERSION" "$support/VERSION"
 cp -X "$project_dir/scripts/installer/preinstall" "$scripts/preinstall"
 cp -X "$project_dir/scripts/installer/postinstall" "$scripts/postinstall"
+if [ -n "$preset" ]; then
+    cp -X "$(python3 "$project_dir/scripts/preset-builds.py" file "$preset")" "$scripts/default-servers.json"
+    chmod 644 "$scripts/default-servers.json"
+fi
 python3 - "$app" "$scripts/requirements.conf" "$project_dir/scripts/installer/Distribution.xml" "$stage/Distribution.xml" <<'PY'
 import pathlib, plistlib, re, subprocess, sys
 app = pathlib.Path(sys.argv[1])
@@ -81,7 +89,11 @@ pkgbuild --nopayload --scripts "$remove_scripts" \
     --identifier net.openconnect-vpn.gui.killswitch.remove --version "$release_version" \
     "$stage/Remove.pkg"
 cp -X "$project_dir/scripts/installer/welcome.html" "$resources/"
-product="$dist_dir/OpenConnect-GUI-KillSwitch-Setup-$(uname -m)-v$release_version.pkg"
+# Nothing a preset adds may be in the files of the normal package.
+if [ -z "$preset" ]; then
+    python3 "$project_dir/scripts/preset-builds.py" check-clean "$payload" "$scripts" "$remove_scripts" "$resources" "$stage/Distribution.xml"
+fi
+product="$dist_dir/OpenConnect-GUI-KillSwitch-Setup-$(uname -m)-v$release_version${preset:+-$preset}.pkg"
 productbuild --distribution "$stage/Distribution.xml" \
     --package-path "$stage" --resources "$resources" "$product"
 (cd "$dist_dir" && shasum -a 256 "$(basename "$product")") > "$product.sha256"

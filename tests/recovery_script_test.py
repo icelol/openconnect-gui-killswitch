@@ -63,6 +63,26 @@ class RecoveryScriptTest(unittest.TestCase):
         self.assertTrue(list(runtime.glob("state.json.corrupt.*")))
         self.assertFalse(any("-X" in args for args in calls))
 
+    def test_valid_boot_policy_is_not_treated_as_damaged(self):
+        # "plutil -lint" rejects JSON, so every healthy file used to be moved
+        # aside as corrupt and reported as invalid metadata.
+        saved = '{"schema":1,"enabled":true,"host":"vpn.example.test","port":443,"addresses":["203.0.113.10"]}'
+        result, support, _, _ = self.run_recovery('{"schema":1,"token":"123"}', saved)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(support.glob("boot.json.corrupt.*")), [])
+        self.assertNotIn("Invalid recovery metadata", result.stderr)
+        self.assertFalse(json.loads((support / "boot.json").read_text())["enabled"])
+
+    def test_damaged_boot_policy_is_kept_for_diagnosis(self):
+        for damaged in ('{"schema":1,"enabled":true,', '', 'not json'):
+            with self.subTest(damaged=damaged):
+                result, support, _, _ = self.run_recovery('{"schema":1,"token":"123"}', damaged)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                kept = list(support.glob("boot.json.corrupt.*"))
+                self.assertEqual(len(kept), 1)
+                self.assertEqual(kept[0].read_text(), damaged)
+                self.assertFalse(json.loads((support / "boot.json").read_text())["enabled"])
+
     def test_invalid_schema_or_token_is_never_released(self):
         for state in ('{"schema":9,"token":"123"}', '{"schema":1,"token":"invalid"}'):
             with self.subTest(state=state):

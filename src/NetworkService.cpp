@@ -12,6 +12,7 @@
 #include "server_storage.h"
 #include "vpninfo.h"
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -28,7 +29,10 @@
 #else
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
+#include <thread>
 #endif
 #include <csignal>
 #include <cstdio>
@@ -57,6 +61,188 @@ void send(QLocalSocket* socket, const QJsonObject& message)
     if (socket->bytesToWrite() > 1024 * 1024) { socket->abort(); return; }
     socket->write(data);
 }
+
+// Without the block there is one attempt and the limit of earlier versions.
+// Under the block an attempt goes to one pinned address and, before the login
+// form, may be followed by another address or by a fresh lookup, so it gets
+// less time, whether one address is pinned or several.
+constexpr int openAttemptLimitMs = 30000;
+constexpr int pinnedAttemptLimitMs = 18000;
+// One Connect tries at most this many addresses before and after a fresh
+// lookup, and stops starting new attempts after the total time below.
+constexpr int maxAttemptsPerRound = 4;
+constexpr int maxConnectTimeMs = 100000;
+
+QByteArray timestamp()
+{
+    const auto now = QDateTime::currentDateTime();
+    return now.toOffsetFromUtc(now.offsetFromUtc()).toString(Qt::ISODateWithMs).toLatin1();
+}
+
+#ifndef Q_OS_WIN
+// Shared with networkServiceLog() and with the fatal-signal handler, which
+// may use nothing but plain descriptors.
+std::atomic<int> logSaved[2] = {-1, -1}, logRead[2] = {-1, -1};
+// The stamper thread has taken text out of a pipe and has not written it yet.
+std::atomic<int> logInTransit{0};
+constexpr int fatalSignals[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE};
+
+void writeAll(int fd, const char* data, size_t size)
+{
+    while (size) {
+        const auto written = ::write(fd, data, size);
+        if (written <= 0) { if (written < 0 && errno == EINTR) continue; return; } // a full disk must not stop the service
+        data += written; size -= size_t(written);
+    }
+}
+#endif
+}
+
+#ifndef Q_OS_WIN
+// The launchd log files receive more than this code writes: Qt warnings, the
+// network script and other child processes share the same descriptors. Their
+// lines pass through a pipe and get a timestamp here, so every line of the
+// service log says when it happened. Lines of networkServiceLog() carry the
+// time of the event already and go straight to the file: they must be there
+// even if the process dies in the next instruction.
+struct ServiceLogStamper::State {
+    QByteArray pending[2];
+    std::atomic<bool> stop{false};
+    std::thread thread;
+    struct sigaction previous[std::size(fatalSignals)]{};
+    bool handlers = false;
+
+    void emitLine(int index, QByteArray line)
+    {
+        if (!line.endsWith('\n')) line += '\n';
+        line.prepend(timestamp() + ' ');
+        writeAll(logSaved[index].load(), line.constData(), size_t(line.size()));
+    }
+    void drain(int index)
+    {
+        char buffer[4096];
+        for (;;) {
+            ++logInTransit;
+            const auto size = ::read(logRead[index].load(), buffer, sizeof(buffer));
+            if (size > 0) {
+                pending[index].append(buffer, qsizetype(size));
+                qsizetype end;
+                while ((end = pending[index].indexOf('\n')) >= 0 || pending[index].size() > 8192) {
+                    if (end < 0) end = pending[index].size() - 1;
+                    emitLine(index, pending[index].left(end + 1));
+                    pending[index].remove(0, end + 1);
+                }
+            }
+            --logInTransit;
+            if (size <= 0) return;
+        }
+    }
+    void run()
+    {
+        for (;;) {
+            pollfd watched[2] = {{logRead[0].load(), POLLIN, 0}, {logRead[1].load(), POLLIN, 0}};
+            ::poll(watched, 2, 200);
+            for (int index = 0; index < 2; ++index) if (logRead[index] >= 0) drain(index);
+            if (stop) break;
+        }
+        for (int index = 0; index < 2; ++index)
+            if (logRead[index] >= 0) { drain(index); if (!pending[index].isEmpty()) emitLine(index, pending[index]); }
+    }
+};
+
+ServiceLogStamper::ServiceLogStamper() : m_state(new State)
+{
+    for (int index = 0; index < 2; ++index) {
+        const int target = index + 1; // stdout, stderr
+        int ends[2];
+        const int saved = ::fcntl(target, F_DUPFD_CLOEXEC, 10);
+        if (saved < 0) continue;
+        if (::pipe(ends) != 0) { ::close(saved); continue; }
+        ::fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+        ::fcntl(ends[0], F_SETFL, ::fcntl(ends[0], F_GETFL) | O_NONBLOCK);
+        if (::dup2(ends[1], target) < 0) { ::close(ends[0]); ::close(ends[1]); ::close(saved); continue; }
+        ::close(ends[1]);
+        logSaved[index] = saved;
+        logRead[index] = ends[0];
+    }
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    if (logRead[0] < 0 && logRead[1] < 0) return;
+    m_state->thread = std::thread([state = m_state] { state->run(); });
+    // abort(), a Qt fatal message, an uncaught exception or a crash end the
+    // process before the thread above runs again; the line that explains the
+    // end would stay in the pipe. The handler moves it to the file first.
+    struct sigaction action{};
+    action.sa_handler = fatalSignal;
+    sigemptyset(&action.sa_mask);
+    for (size_t index = 0; index < std::size(fatalSignals); ++index)
+        ::sigaction(fatalSignals[index], &action, &m_state->previous[index]);
+    m_state->handlers = true;
+}
+
+ServiceLogStamper::~ServiceLogStamper()
+{
+    if (m_state->handlers)
+        for (size_t index = 0; index < std::size(fatalSignals); ++index)
+            ::sigaction(fatalSignals[index], &m_state->previous[index], nullptr);
+    // Give the descriptors back first: nothing written from now on can
+    // wait for a reader that is about to stop.
+    std::fflush(stdout); std::fflush(stderr);
+    for (int index = 0; index < 2; ++index)
+        if (logRead[index] >= 0) ::dup2(logSaved[index], index + 1);
+    m_state->stop = true;
+    if (m_state->thread.joinable()) m_state->thread.join();
+    for (int index = 0; index < 2; ++index) {
+        const int read = logRead[index].exchange(-1), saved = logSaved[index].exchange(-1);
+        if (read >= 0) ::close(read);
+        if (saved >= 0) ::close(saved);
+    }
+    delete m_state;
+}
+
+// Runs inside a signal handler: only read, write, dup2, poll, sigaction and
+// raise, and no memory that another thread may be changing.
+void ServiceLogStamper::fatalSignal(int signal)
+{
+    for (int index = 0; index < 2; ++index) {
+        const int from = logRead[index].load(), to = logSaved[index].load();
+        if (from < 0 || to < 0) continue;
+        ::dup2(to, index + 1); // whatever is written from now on needs no reader
+        char buffer[4096];
+        for (;;) {
+            const auto size = ::read(from, buffer, sizeof(buffer));
+            if (size <= 0) break;
+            writeAll(to, buffer, size_t(size));
+        }
+    }
+    // The stamper thread may be between its read and its write.
+    for (int waited = 0; waited < 50 && logInTransit.load() > 0; ++waited) ::poll(nullptr, 0, 1);
+    struct sigaction standard{};
+    standard.sa_handler = SIG_DFL;
+    sigemptyset(&standard.sa_mask);
+    ::sigaction(signal, &standard, nullptr);
+    ::raise(signal);
+}
+#endif
+
+namespace {
+// Only the first line, without anything the progress filter would withhold.
+QString loggable(const QString& text)
+{
+    return safeVpnProgress(text.section('\n', 0, 0)).left(300);
+}
+}
+
+void networkServiceLog(const QString& line)
+{
+    QByteArray text = timestamp() + ' ' + line.toUtf8();
+    text.replace('\n', ' ');
+    text += '\n';
+    // One write per line: lines of different threads do not interleave.
+#ifndef Q_OS_WIN
+    if (const int direct = logSaved[1].load(); direct >= 0) { writeAll(direct, text.constData(), size_t(text.size())); return; }
+#endif
+    std::fwrite(text.constData(), 1, size_t(text.size()), stderr);
+    std::fflush(stderr);
 }
 
 QString networkServiceSocket()
@@ -75,15 +261,30 @@ ServiceVpnSession::ServiceVpnSession(NetworkGuard* guard, const QJsonObject& pro
     m_cancelRetry.setInterval(100);
     connect(&m_cancelRetry, &QTimer::timeout, this, [this] {
         QMutexLocker lock(&m_lock);
+        // The attempt this request was meant for may be over; a later one
+        // must not inherit its cancellation.
+        if (!m_cancelled && !m_attemptTimedOut) { m_cancelRetry.stop(); return; }
         queueCancelLocked();
     });
     m_connectDeadline.setParent(this);
     m_connectDeadline.setObjectName("vpnConnectDeadline");
     m_connectDeadline.setSingleShot(true);
-    m_connectDeadline.setInterval(30000);
+    m_connectDeadline.setInterval(openAttemptLimitMs);
     connect(&m_connectDeadline, &QTimer::timeout, this, [this] {
         if (m_cancelled || m_connected || awaitingInput()) return;
-        error(m_phase == "authenticating"
+        {
+            QMutexLocker lock(&m_lock);
+            if (m_deadlineSerial != m_attemptSerial) return; // that attempt has ended by itself
+            // No login form yet, so nothing was typed and another pinned
+            // address may still work: end this attempt only. This is not a
+            // cancel by the user; the session thread decides what follows.
+            if (m_softDeadline && !m_formSeen && m_fd >= 0) {
+                m_attemptTimedOut = true;
+                queueCancelLocked();
+                return;
+            }
+        }
+        report(m_phase == "authenticating"
             ? "VPN server did not complete authentication within 90 seconds. Password acceptance was not confirmed."
             : m_phase == "tunnel"
             ? "VPN tunnel setup timed out after authentication."
@@ -96,7 +297,7 @@ ServiceVpnSession::ServiceVpnSession(NetworkGuard* guard, const QJsonObject& pro
         if (kind == "phase") {
             m_phase = event.value("phase").toString();
             if (m_cancelled || m_connected || awaitingInput()) return;
-            m_connectDeadline.start(m_phase == "authenticating" ? 90000 : m_phase == "tunnel" ? 60000 : 30000);
+            m_connectDeadline.start(m_phase == "authenticating" ? 90000 : m_phase == "tunnel" ? 60000 : m_preAuthLimitMs.load());
         }
     });
     m_connectDeadline.start();
@@ -123,6 +324,19 @@ void ServiceVpnSession::queueCancelLocked()
         QMetaObject::invokeMethod(&m_cancelRetry, "start", Qt::AutoConnection);
     else
         QMetaObject::invokeMethod(&m_cancelRetry, "stop", Qt::AutoConnection);
+}
+
+// The block was enabled under this running session. Its connection was made
+// before the block: the firewall has no state for it, the gateway rule admits
+// only new connections of this service, and nothing made earlier is trusted.
+// Left alone the session would stall until dead-peer detection. "Pause" makes
+// the library close its connections at once; VpnInfo::mainloop() then enters
+// the main loop again, which reconnects with the session cookie - no login -
+// to the address this session is on, now pinned first.
+bool ServiceVpnSession::reconnect()
+{
+    QMutexLocker lock(&m_lock);
+    return m_fd >= 0 && !m_cancelled && writeCommand(m_fd, OC_CMD_PAUSE);
 }
 
 void ServiceVpnSession::requestStats()
@@ -203,14 +417,181 @@ void ServiceVpnSession::stats(const oc_stats* value, const QString& dtls)
 
 void ServiceVpnSession::error(const QString& message)
 {
-    if (!m_cancelled && !m_reportedError.exchange(true)) {
-        emit notification({{"event", "error"}, {"message", message.left(4096)}});
+    // An attempt that may be repeated with another address keeps its error to
+    // itself: the user is told once, when the Connect as a whole has failed.
+    if (m_holdErrors) {
+        QMutexLocker lock(&m_lock);
+        if (m_heldError.isEmpty()) m_heldError = message;
+        return;
     }
+    report(message);
+}
+
+void ServiceVpnSession::report(const QString& message, const QString& code, const QString& detail)
+{
+    if (m_cancelled || m_reportedError.exchange(true)) return;
+    QJsonObject event{{"event", "error"}, {"message", message.left(4096)}};
+    if (!code.isEmpty()) event.insert("code", code);
+    if (!detail.isEmpty()) event.insert("detail", detail.left(1024));
+    emit notification(event);
 }
 
 void ServiceVpnSession::firewallError(const QString& message)
 {
-    emit notification({{"event", "firewallError"}, {"message", message.left(4096)}});
+    QJsonObject event{{"event", "firewallError"}, {"message", message.left(4096)}};
+    if (!message.isEmpty()) {
+        QMutexLocker lock(&m_lock);
+        if (!m_failureCode.isEmpty()) event.insert("code", m_failureCode);
+    }
+    emit notification(event);
+}
+
+void ServiceVpnSession::failureCode(const QString& code)
+{
+    QMutexLocker lock(&m_lock);
+    m_failureCode = code;
+}
+
+// Called by the session thread once the firewall accepted the gateway: from
+// here the address this attempt goes to is known.
+void ServiceVpnSession::gatewayPrepared()
+{
+    m_candidate = m_guard->gatewayCandidate(m_gateway);
+    if (!m_candidate.total) return; // no block: one ordinary attempt, as always
+    if (!m_roundTotal) {
+        int untried = 0;
+        for (const auto& address : m_candidate.addresses) untried += !m_failedAddresses.contains(address);
+        m_roundIndex = 0;
+        m_roundTotal = qBound(1, untried, maxAttemptsPerRound);
+    }
+    ++m_roundIndex;
+    m_preAuthLimitMs = pinnedAttemptLimitMs;
+    m_holdErrors = true;
+    m_softDeadline = true;
+    networkServiceLog(QStringLiteral("VPN attempt %1/%2: gateway=%3 address=%4 pinned=%5")
+        .arg(m_roundIndex).arg(m_roundTotal).arg(m_gateway.host(), m_candidate.address).arg(m_candidate.total));
+    if (m_cancelled) return;
+    emit notification({{"event", "attempt"}, {"index", m_roundIndex}, {"total", qMax(m_roundIndex, m_roundTotal)}});
+}
+
+void ServiceVpnSession::authFormSeen()
+{
+    m_formSeen = true;
+    m_softDeadline = false;
+    m_holdErrors = false;
+    if (!m_candidate.total) return;
+    networkServiceLog(QStringLiteral("VPN attempt %1/%2 reached the login form: address=%3")
+        .arg(m_roundIndex).arg(m_roundTotal).arg(m_candidate.address));
+    QString orderError;
+    m_guard->promoteGatewayAddress(m_gateway, m_candidate.address, orderError);
+    if (!orderError.isEmpty()) networkServiceLog("Gateway address order was not saved: " + orderError);
+}
+
+void ServiceVpnSession::beginAttempt(qintptr fd)
+{
+    quint64 serial;
+    {
+        QMutexLocker lock(&m_lock);
+        m_fd = fd;
+        m_cancelCommandSent = false;
+        m_attemptTimedOut = false;
+        m_failureCode.clear();
+        m_heldError.clear();
+        serial = ++m_attemptSerial;
+    }
+    m_candidate = {};
+    m_formSeen = false;
+    m_softDeadline = false;
+    m_holdErrors = false;
+    ++m_attempts;
+    // The timer belongs to the control thread. The serial ties it to this
+    // attempt: a limit that expires late must not end the next one.
+    QMetaObject::invokeMethod(this, [this, serial] {
+        m_deadlineSerial = serial;
+        if (!m_cancelled && !m_connected) m_connectDeadline.start(m_preAuthLimitMs.load());
+    }, Qt::QueuedConnection);
+}
+
+// Returns whether the time limit, and not the user or the server, ended it.
+bool ServiceVpnSession::endAttempt()
+{
+    QMutexLocker lock(&m_lock);
+    m_fd = -1;
+    ++m_attemptSerial;
+    m_softDeadline = false;
+    return m_attemptTimedOut.exchange(false);
+}
+
+// A failed attempt of the session thread: true when the same Connect goes on
+// with another pinned address. Never after the login form was seen, because
+// that would send typed credentials again or ask for them twice.
+bool ServiceVpnSession::retryAfterFailure(VpnInfo& vpn, bool timedOut)
+{
+    m_holdErrors = false;
+    QString held;
+    { QMutexLocker lock(&m_lock); held = m_heldError; }
+    const auto timeoutText = QStringLiteral("VPN connection timed out while contacting the login server.");
+    const auto reason = timedOut ? timeoutText : !held.isEmpty() ? held : vpn.last_err;
+    m_lastFailure = reason;
+    const bool beforeLogin = vpn.loginAttempted && !vpn.authFormSeen && !m_formSeen && !vpn.killSwitchFailed;
+    if (!beforeLogin || !m_candidate.total) {
+        if (vpn.authFormSeen || m_formSeen) networkServiceLog(QStringLiteral("VPN session did not complete after the login form%1").arg(timedOut ? " (time limit)" : ""));
+        else networkServiceLog(QStringLiteral("VPN connection failed: %1 code=%2").arg(loggable(reason), vpn.last_err_code));
+        report(reason, vpn.last_err_code);
+        return false;
+    }
+    m_failedAddresses << m_candidate.address;
+    networkServiceLog(QStringLiteral("VPN attempt %1/%2 failed before login: address=%3 reason=%4")
+        .arg(m_roundIndex).arg(m_roundTotal).arg(m_candidate.address, timedOut
+            ? QStringLiteral("no login form within %1 s").arg(m_preAuthLimitMs.load() / 1000) : loggable(reason)));
+    QString orderError;
+    m_guard->demoteGatewayAddress(m_gateway, m_candidate.address, orderError);
+    if (!orderError.isEmpty()) networkServiceLog("Gateway address order was not saved: " + orderError);
+    const bool timeLeft = m_connectTime.elapsed() < maxConnectTimeMs && m_attempts < 2 * maxAttemptsPerRound;
+    auto next = m_guard->gatewayCandidate(m_gateway);
+    // The cap of a round is there for addresses that take their whole time
+    // limit. One that failed by itself (no route to its family, a refused
+    // connection) cost nothing and must not keep the next address untried.
+    if (timeLeft && next.total && !m_failedAddresses.contains(next.address)
+        && (m_roundIndex < m_roundTotal || !timedOut)) {
+        if (m_roundIndex >= m_roundTotal) m_roundTotal = m_roundIndex + 1; // never "5 of 4"
+        return true;
+    }
+    // Every pinned address failed. The gateway may have moved, or the first
+    // lookup happened behind a captive portal: ask once more, and go on only
+    // if that produced an address that was not tried yet.
+    if (timeLeft && !m_refreshed) {
+        m_refreshed = true;
+        QString refreshError;
+        const bool changed = m_guard->refreshGatewayAddresses(m_gateway, refreshError);
+        if (!refreshError.isEmpty()) firewallError(refreshError);
+        next = m_guard->gatewayCandidate(m_gateway);
+        networkServiceLog(QStringLiteral("Gateway addresses after a fresh lookup: changed=%1 pinned=%2").arg(changed).arg(next.total));
+        if (changed && next.total && !m_failedAddresses.contains(next.address)) {
+            m_roundTotal = 0; // counted again from the new list
+            return true;
+        }
+    }
+    // One pinned address or several: every one of them was tried. What the
+    // last attempt said (a certificate, a time limit) goes along as detail.
+    networkServiceLog(QStringLiteral("VPN connection failed: none of %1 gateway address(es) answered; last reason: %2")
+        .arg(m_failedAddresses.size()).arg(loggable(reason)));
+    report(QStringLiteral("None of the %1 VPN gateway addresses answered.").arg(m_failedAddresses.size()),
+        QStringLiteral("gateway-addresses-exhausted"), reason);
+    return false;
+}
+
+// Between two attempts of one Connect the tunnel exception and the endpoints
+// of the failed attempt are removed. When that fails the Connect ends here,
+// and it must end like any other: with the error the user is waiting for.
+bool ServiceVpnSession::releaseForNextAttempt()
+{
+    QString cleanup;
+    if (m_guard->lockTunnel(cleanup)) return true;
+    firewallError(cleanup);
+    networkServiceLog(QStringLiteral("VPN connect stopped between attempts: %1").arg(cleanup));
+    report(m_lastFailure.isEmpty() ? cleanup : m_lastFailure, {}, cleanup);
+    return false;
 }
 
 void ServiceVpnSession::progress(int level, const QString& message)
@@ -229,16 +610,22 @@ void ServiceVpnSession::progress(int level, const QString& message)
 
 void ServiceVpnSession::phase(const QString& phase)
 {
+    // Past the login (with or without a form) an attempt is never repeated
+    // and its time limits are the long, final ones.
+    if (phase == "tunnel" || phase == "authenticating") {
+        m_formSeen = true; m_softDeadline = false; m_holdErrors = false;
+    }
     if (!m_cancelled) emit notification({{"event", "phase"}, {"phase", phase}});
 }
 
 void ServiceVpnSession::run()
 {
-    const QUrl gateway(m_profile.value("gateway").toString());
-    // One retry only: when the pinned gateway addresses did not answer and a
-    // fresh lookup returned different ones (the gateway moved, or the first
-    // lookup happened behind a captive portal).
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    m_gateway = QUrl(m_profile.value("gateway").toString());
+    m_connectTime.start();
+    // Under the kill switch every attempt goes to one pinned address. An
+    // attempt that fails before the login form moves that address to the end
+    // and the next one is tried, see retryAfterFailure().
+    for (;;) {
         auto profile = new StoredServer;
         profile->set_server_gateway(m_profile.value("gateway").toString());
         profile->set_protocol_name(m_profile.value("protocol").toString("anyconnect"));
@@ -259,32 +646,31 @@ void ServiceVpnSession::run()
                 static_cast<VpnCallbacks*>(this));
             profile = nullptr; // VpnInfo owns it now.
             vpn.killSwitch = m_guard;
-            vpn.setUrl(gateway);
-            { QMutexLocker lock(&m_lock); m_fd = vpn.get_cmd_fd(); }
+            vpn.setUrl(m_gateway);
+            beginAttempt(vpn.get_cmd_fd());
             // Destroy this binding before VpnInfo closes the descriptor, including
             // during exceptions. A recycled fd must never receive our commands.
-            const auto unbind = qScopeGuard([this] { QMutexLocker lock(&m_lock); m_fd = -1; });
+            bool timedOut = false, bound = true;
+            const auto unbind = qScopeGuard([&] { if (bound) endAttempt(); });
             if (m_cancelled) cancel();
             if (!m_cancelled) {
                 const int result = vpn.connect();
-                if (result == 0 && !m_cancelled) vpn.mainloop();
-                else if (!m_cancelled) {
-                    QString refreshError;
+                if (result == 0 && !m_cancelled) {
+                    m_softDeadline = false; m_holdErrors = false;
+                    vpn.mainloop();
+                } else {
+                    timedOut = endAttempt(); bound = false;
                     // Nothing was typed yet, so repeating the attempt cannot
                     // resend or re-prompt for credentials.
-                    retry = attempt == 0 && !vpn.authFormSeen
-                        && m_guard->refreshGatewayAddresses(gateway, refreshError);
-                    if (!refreshError.isEmpty()) firewallError(refreshError);
-                    if (!retry) error(vpn.last_err);
+                    if (!m_cancelled) retry = retryAfterFailure(vpn, timedOut);
                 }
             }
         } catch (const std::exception& exception) {
             delete profile;
-            error(QString::fromUtf8(exception.what()));
+            m_holdErrors = false;
+            report(QString::fromUtf8(exception.what()));
         }
-        if (!retry || m_cancelled) break;
-        QString cleanup;
-        if (!m_guard->lockTunnel(cleanup)) { firewallError(cleanup); break; }
+        if (!retry || m_cancelled || !releaseForNextAttempt()) break;
     }
     QString cleanup;
     if (!m_guard->lockTunnel(cleanup)) firewallError(cleanup);
@@ -299,28 +685,53 @@ NetworkService::NetworkService(NetworkGuard* guard, NetworkServiceIdentity allow
     connect(&m_server, &QLocalServer::newConnection, this, &NetworkService::accept);
     connect(&m_monitor, &QTimer::timeout, this, [this] {
         if (m_session && m_vpnState == "connected") m_session->requestStats();
-        if (m_bootRestorePending && !m_busy && !m_bootRestore.isRunning()
+        // Restoring also removes the tunnel exception, so never under a session.
+        if (m_bootRestorePending && !m_busy && !m_session && !m_bootRestore.isRunning()
             && ++m_bootRestoreTicks >= bootRestoreRetryTicks) {
             m_bootRestoreTicks = 0;
             retryBootRestore();
             return;
         }
-        if (m_busy || m_recoveryRequired || m_verification.isRunning() || !m_guard->isArmed()) return;
+        // A startup failure is resolved by a command or by the restore above.
+        // Everything else keeps being checked: one pfctl call that timed out
+        // must not leave "not confirmed" on screen for the whole uptime. With
+        // the block off only an unconfirmed OFF is worth another look.
+        if (m_busy || m_startupFailure || m_verification.isRunning()
+            || (!m_guard->isArmed() && m_verified)) return;
         auto watcher = new QFutureWatcher<QString>(this);
-        connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
+        const auto generation = m_generation;
+        connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, generation] {
             const auto error = watcher->result(); watcher->deleteLater();
-            if (!m_busy && m_guard->isArmed()) {
-                m_verified = error.isEmpty();
+            if (m_busy || m_startupFailure || generation != m_generation) return; // a command took over
+            const bool changed = m_verified != error.isEmpty();
+            m_verified = error.isEmpty();
+            if (error.isEmpty()) {
                 // A passed check describes the present state: an earlier
-                // failure must not stay on screen after it is gone.
-                if (error.isEmpty()) { m_error.clear(); m_firewallErrorAction.clear(); }
-                else m_error = error;
-                broadcast();
+                // verification failure must not stay on screen after it is
+                // gone. What an explicit command reported is not its to clear.
+                if (!m_errorSticky) { m_error.clear(); m_firewallErrorAction.clear(); m_errorCode.clear(); }
+                m_recoveryRequired = m_errorSticky && m_firewallErrorAction == "disable";
+                if (changed) networkServiceLog("Firewall verification passed again");
+            } else if (!m_errorSticky) {
+                if (m_error != error) networkServiceLog("Firewall verification failed: " + error);
+                m_error = error; m_errorCode.clear();
+            } else if (changed) {
+                networkServiceLog("Firewall verification failed: " + error);
             }
+            broadcast();
         });
         m_verification = QtConcurrent::run([this] { QString e; m_guard->verify(e); return e; });
         watcher->setFuture(m_verification);
     });
+}
+
+// ON is saved, the block is not installed: the network is open although the
+// user asked for protection. Say so in one recognisable way.
+void NetworkService::setRequestedNotActive(const QString& reason)
+{
+    m_error = QStringLiteral("Kill switch is requested but is not active: %1").arg(reason);
+    m_errorCode = QStringLiteral("requested-not-active");
+    m_errorSticky = false;
 }
 
 // The saved ON policy could not be applied when the service started, for
@@ -336,16 +747,19 @@ void NetworkService::retryBootRestore()
         // A user command issued meanwhile owns the outcome and its own report.
         if (generation != m_generation || !m_bootRestorePending) return;
         if (!result.error.isEmpty()) {
-            if (m_error != result.error) { m_error = result.error; broadcast(); }
+            const auto before = m_error;
+            if (m_guard->isArmed()) { m_error = result.error; m_errorCode.clear(); }
+            else setRequestedNotActive(result.error);
+            if (m_error != before) { networkServiceLog("Firewall restore failed again: " + result.error); broadcast(); }
             return;
         }
-        m_bootRestorePending = false;
+        m_bootRestorePending = false; m_startupFailure = false;
         m_desired = m_guard->isRequested();
         m_verified = result.verified;
         m_recoveryRequired = !m_verified;
-        m_error.clear(); m_firewallErrorAction.clear();
-        std::fprintf(stderr, "Firewall restored after a failed start: requested=%d armed=%d verified=%d\n",
-            int(m_desired), int(m_guard->isArmed()), int(m_verified));
+        m_error.clear(); m_firewallErrorAction.clear(); m_errorCode.clear(); m_errorSticky = false;
+        networkServiceLog(QStringLiteral("Firewall restored after a failed start: requested=%1 armed=%2 verified=%3")
+            .arg(m_desired).arg(m_guard->isArmed()).arg(m_verified));
         broadcast();
     });
     m_bootRestore = QtConcurrent::run([this] {
@@ -404,8 +818,9 @@ bool NetworkService::supportedProtocol(const QString& protocol)
     return found;
 }
 
-bool NetworkService::start(QString& error, const QString& recoveryError)
+bool NetworkService::listen(QString& error)
 {
+    if (m_listening) return true;
 #ifdef Q_OS_WIN
     const auto parent = WindowsSystemService::directory();
     if (!WindowsSystemService::isSystem() || !WindowsSystemService::trustedFile(parent)) {
@@ -441,20 +856,34 @@ bool NetworkService::start(QString& error, const QString& recoveryError)
     // reported in the diagnostics instead of leaving the computer without VPN.
     QString pipeError;
     m_controlPipeRestricted = WindowsSystemService::restrictControlPipe(m_socketPath, pipeError);
-    if (!m_controlPipeRestricted) std::fprintf(stderr, "Control pipe: %s\n", qPrintable(pipeError));
+    if (!m_controlPipeRestricted) networkServiceLog("Control pipe: " + pipeError);
 #endif
 #ifndef Q_OS_WIN
     if (::chmod(path.constData(), 0600) != 0 || ::chown(path.constData(), m_allowedUser, -1) != 0) {
         error = "Cannot protect network service socket"; m_server.close(); return false;
     }
 #endif
+    m_listening = true;
+    return true;
+}
+
+bool NetworkService::start(QString& error, const QString& recoveryError)
+{
+    if (!listen(error)) return false;
+    // The saved intent may have been read after this object was created.
+    m_desired = m_guard->isRequested();
     // Recovery failures must never remove the control path needed to turn OFF.
     // Keep the failure visible; accepting IPC does not claim a working firewall.
-    m_recoveryRequired = !recoveryError.isEmpty();
+    m_recoveryRequired = m_startupFailure = !recoveryError.isEmpty();
     // Only a saved ON is retried; a failed cleanup for OFF stays a manual step.
     m_bootRestorePending = m_recoveryRequired && m_guard->isRequested();
     m_verified = !m_recoveryRequired && m_guard->verify(error);
-    if (!m_verified) m_error = recoveryError.isEmpty() ? error : recoveryError;
+    if (!m_verified) {
+        m_error = recoveryError.isEmpty() ? error : recoveryError;
+        if (m_bootRestorePending && !m_guard->isArmed()) setRequestedNotActive(recoveryError);
+        networkServiceLog(QStringLiteral("Firewall state at start: requested=%1 armed=%2 verified=0 reason=%3")
+            .arg(m_desired).arg(m_guard->isArmed()).arg(m_error));
+    }
     m_monitor.start(3000);
     return true;
 }
@@ -464,6 +893,8 @@ QJsonObject NetworkService::status() const
     auto vpn = m_vpnDetails;
     vpn.insert("state", m_vpnState);
     vpn.insert("phaseElapsedMs", QString::number(m_phaseTime.elapsed()));
+    // A snapshot with its own lock: never waits for pfctl or a DNS lookup.
+    const auto gateway = m_guard->gatewayStatus();
     return {{"schema", 1}, {"capabilities", QJsonObject{{"explicitOff", true}, {"diagnostics", true}, {"heartbeat", true}}},
         {"service", QJsonObject{{"version", PROJECT_VERSION}, {"pid", QString::number(QCoreApplication::applicationPid())},
             {"uptimeMs", QString::number(m_uptime.elapsed())},
@@ -473,7 +904,10 @@ QJsonObject NetworkService::status() const
             }}, {"revision", QString::number(m_revision)},
         {"firewall", QJsonObject{{"requested", m_desired}, {"armed", m_guard->isArmed()},
             {"verified", m_verified}, {"busy", m_busy}, {"recoveryRequired", m_recoveryRequired},
-            {"tunnel", m_guard->hasTunnel()}, {"error", m_error}, {"errorAction", m_firewallErrorAction}}},
+            {"tunnel", m_guard->hasTunnel()}, {"error", m_error}, {"errorAction", m_firewallErrorAction},
+            {"errorCode", m_error.isEmpty() ? QString() : m_errorCode},
+            {"gatewayHost", gateway.host}, {"gatewayPinned", gateway.pinned},
+            {"notice", gateway.notice}, {"noticeDetail", gateway.noticeDetail}}},
         {"vpn", vpn}};
 }
 
@@ -584,7 +1018,8 @@ void NetworkService::dispatch(QLocalSocket* socket, const QJsonObject& request)
         if (enabled || !m_session) m_gateway = gateway;
         m_bootRestorePending = false; // an explicit command replaces the saved intent
         m_guard->requestEnabled(m_desired); // OFF intent never waits for DNS/auth.
-        std::fprintf(stderr, "Firewall request: enabled=%d\n", int(m_desired));
+        networkServiceLog(QStringLiteral("Firewall request: enabled=%1 gateway=%2")
+            .arg(m_desired).arg(QUrl(m_gateway).host()));
         reply(socket, id, {{"accepted", true}});
         changeFirewall(); return;
     }
@@ -632,27 +1067,63 @@ void NetworkService::dispatch(QLocalSocket* socket, const QJsonObject& request)
 void NetworkService::changeFirewall()
 {
     if (m_busy) { broadcast(); return; }
-    m_busy = true; m_verified = false; m_error.clear();
+    m_busy = true; m_verified = false; m_error.clear(); m_errorCode.clear(); m_errorSticky = false;
     const bool enabled = m_desired;
+    const bool wasArmed = m_guard->isArmed();
     const auto generation = m_generation;
     const auto gateway = m_gateway;
     auto watcher = new QFutureWatcher<FirewallResult>(this);
-    connect(watcher, &QFutureWatcher<FirewallResult>::finished, this, [this, watcher, generation, enabled] {
+    connect(watcher, &QFutureWatcher<FirewallResult>::finished, this, [this, watcher, generation, enabled, wasArmed] {
         const auto result = watcher->result();
         m_error = result.error; watcher->deleteLater(); m_busy = false;
+#ifndef Q_OS_WIN
+        // PF keeps no state for a connection made before the block and the
+        // rules admit only new ones: the session reconnects now instead of
+        // stalling until dead-peer detection (see ServiceVpnSession::reconnect).
+        // This comes before the check for a newer command: the run that armed
+        // the block is the only one that knows it was not armed before.
+        if (enabled && !wasArmed && m_guard->isArmed() && m_session && m_vpnState == "connected")
+            networkServiceLog(m_session->reconnect()
+                ? QStringLiteral("Kill switch enabled during a VPN session: the session reconnects to its pinned gateway")
+                : QStringLiteral("Kill switch enabled during a VPN session: the reconnect request could not be sent"));
+#else
+        Q_UNUSED(wasArmed);
+#endif
         if (generation != m_generation) { changeFirewall(); return; }
         m_verified = result.verified;
+        // What the command itself reported stays until the next command or a
+        // successful connect. A state that merely could not be read back (one
+        // pfctl call timed out) heals with the next check that passes.
+        const bool readBack = result.code == "verification";
+        m_errorCode = readBack ? QString() : result.code;
+        m_errorSticky = result.command && !readBack;
+        m_startupFailure = false;
         m_recoveryRequired = !m_verified || (!enabled && !m_error.isEmpty());
         m_firewallErrorAction = m_error.isEmpty() ? QString() : enabled ? "enable" : "disable";
         if (!m_error.isEmpty()) { m_desired = m_guard->isArmed(); m_guard->requestEnabled(m_desired); }
-        std::fprintf(stderr, "Firewall result: requested=%d armed=%d verified=%d\n",
-            int(m_desired), int(m_guard->isArmed()), int(m_verified));
+        const auto gateway = m_guard->gatewayStatus();
+        networkServiceLog(QStringLiteral("Firewall result: requested=%1 armed=%2 verified=%3 gateway=%4 pinned=%5 notice=%6 code=%7 error=%8")
+            .arg(m_desired).arg(m_guard->isArmed()).arg(m_verified).arg(gateway.host).arg(gateway.pinned)
+            .arg(gateway.notice, m_errorCode, m_error));
         broadcast();
+        if (enabled && !m_error.isEmpty() && !m_guard->isArmed() && !m_pendingProfile.isEmpty()) {
+            // A Connect that arrived while this command was running was made
+            // by someone who had just asked for protection. The block is not
+            // there: starting that VPN now would be a tunnel without the kill
+            // switch and without a word about it.
+            m_pendingProfile = {};
+            networkServiceLog(QStringLiteral("VPN connect refused: the kill switch could not be enabled (code=%1)").arg(m_errorCode));
+            QJsonObject event{{"event", "error"}, {"message", m_error.left(4096)}};
+            if (!m_errorCode.isEmpty()) event.insert("code", m_errorCode);
+            if (m_owner) send(m_owner, event);
+            m_vpnState = "disconnected"; m_vpnDetails = {}; broadcast();
+        }
         if (!m_pendingProfile.isEmpty()) startVpn();
     });
     m_firewallTask = QtConcurrent::run([this, enabled, gateway] {
         FirewallResult result;
-        if (enabled) m_guard->arm(QUrl(gateway), result.error); else m_guard->disable(result.error);
+        if (enabled) m_guard->arm(QUrl(gateway), result.error, &result.code); else m_guard->disable(result.error);
+        result.command = !result.error.isEmpty();
         QString verification;
         result.verified = m_guard->verify(verification);
         if (result.error.isEmpty()) result.error = verification;
@@ -671,7 +1142,10 @@ void NetworkService::startVpn()
     connect(m_session, &QThread::finished, this, [this] {
         auto old = m_session; m_session = nullptr; old->deleteLater();
         m_vpnState = "disconnected"; m_vpnDetails = {}; broadcast();
+        networkServiceLog(QStringLiteral("VPN session ended: armed=%1").arg(m_guard->isArmed()));
     });
+    networkServiceLog(QStringLiteral("VPN connect: gateway=%1 armed=%2 requested=%3")
+        .arg(QUrl(m_gateway).host()).arg(m_guard->isArmed()).arg(m_guard->isRequested()));
     m_session->start();
 }
 
@@ -685,16 +1159,43 @@ void NetworkService::sessionEvent(const QJsonObject& event)
         if (m_owner) send(m_owner, event);
     } else if (kind == "phase") {
         m_vpnDetails.insert("phase", event.value("phase")); m_phaseTime.restart(); broadcast();
+    } else if (kind == "attempt") {
+        // Which pinned gateway address is being tried; mirrored in the status
+        // for clients that connect later.
+        m_vpnDetails.insert("attempt", event.value("index")); m_vpnDetails.insert("attempts", event.value("total"));
+        broadcast();
+        for (auto client : m_clients)
+            if (client->property("authenticated").toBool()) send(client, event);
     } else if (kind == "connected") {
-        m_vpnDetails = event; m_vpnDetails.remove("event"); m_vpnState = "connected"; broadcast();
+        m_vpnDetails = event; m_vpnDetails.remove("event"); m_vpnState = "connected";
+        // A working connection answers what an earlier command complained
+        // about - unless the complaint is that the block could not be enabled
+        // and it still is not: a tunnel does not make that untrue.
+        if (m_errorSticky && !m_recoveryRequired && !(m_firewallErrorAction == "enable" && !m_guard->isArmed())) {
+            m_error.clear(); m_firewallErrorAction.clear(); m_errorCode.clear(); m_errorSticky = false;
+        }
+        networkServiceLog(QStringLiteral("VPN connected: armed=%1 tunnel=%2").arg(m_guard->isArmed()).arg(m_guard->hasTunnel()));
+        broadcast();
     } else if (kind == "error") {
         m_vpnDetails.insert("phase", "cancelling"); m_vpnState = "disconnecting"; m_phaseTime.restart(); broadcast();
         if (m_owner) send(m_owner, event);
     } else if (kind == "firewallError") {
-        if (!event.value("message").toString().isEmpty()) {
-            m_error = event.value("message").toString(); m_verified = false;
-        } else if (m_verified) {
-            m_error.clear(); m_firewallErrorAction.clear(); // the session reports recovery
+        const auto message = event.value("message").toString();
+        if (!message.isEmpty()) {
+            m_error = message; m_verified = false;
+            m_errorCode = event.value("code").toString(); m_errorSticky = false;
+            networkServiceLog(QStringLiteral("Firewall error reported by the VPN session: code=%1 %2").arg(m_errorCode, message));
+        } else {
+            // Connect applied a saved ON that could not be applied at start
+            // (NetworkGuard::prepareConnection): nothing is left to restore,
+            // and restoring now would take the tunnel away from this session.
+            if (m_bootRestorePending && m_guard->isArmed()) {
+                m_bootRestorePending = false; m_startupFailure = false; m_recoveryRequired = false;
+                m_verified = true; m_desired = true;
+                networkServiceLog("Firewall applied by Connect after a failed start");
+            }
+            // The session reports recovery; an explicit command's error stays.
+            if (m_verified && !m_errorSticky) { m_error.clear(); m_firewallErrorAction.clear(); m_errorCode.clear(); }
         }
         broadcast();
     } else {
@@ -709,7 +1210,7 @@ static int runNetworkServiceLoop(int argc, char** argv)
 #ifdef Q_OS_WIN
     if (!WindowsSystemService::isSystem()) return 1;
 #else
-    if (::geteuid() != 0) { std::fprintf(stderr, "Network service requires root\n"); return 1; }
+    if (::geteuid() != 0) { networkServiceLog("Network service requires root"); return 1; }
     ::signal(SIGPIPE, SIG_IGN);
     ::signal(SIGTERM, requestStop);
     ::signal(SIGINT, requestStop);
@@ -727,26 +1228,34 @@ static int runNetworkServiceLoop(int argc, char** argv)
     const auto runtime = WindowsSystemService::directory();
     const auto user = WindowsSystemService::allowedUser();
     if (user.isEmpty() || !WindowsSystemService::trustedFile(runtime)) {
-        std::fprintf(stderr, "Service configuration ownership or account is invalid\n");
+        networkServiceLog("Service configuration ownership or account is invalid");
         return 1;
     }
     QString environmentError;
     if (!WindowsSystemService::prepareEnvironment(environmentError)) {
-        std::fprintf(stderr, "%s\n", qPrintable(environmentError));
+        networkServiceLog(environmentError);
         return 1;
     }
+    // Messages of Qt itself go to the same log; give them a timestamp too.
+    qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString& message) { networkServiceLog(message); });
     openconnect_init_ssl();
     NetworkGuard guard({}, runtime + "/state.json");
+    guard.setLog(networkServiceLog);
     QString recoveryError, error;
-    if (!guard.restoreBootProtection(recoveryError) || !guard.lockTunnel(recoveryError))
-        std::fprintf(stderr, "Firewall recovery needs attention; OFF control remains available\n");
     NetworkService service(&guard, user, networkServiceSocket());
+    // The control path comes first, as on macOS: a process that cannot be
+    // told OFF must not be the one that installs the saved block.
+    if (!service.listen(error)) { networkServiceLog("Control pipe is not available, firewall left untouched: " + error); return 1; }
+    if (!guard.restoreBootProtection(recoveryError) || !guard.lockTunnel(recoveryError))
+        networkServiceLog("Firewall recovery needs attention; OFF control remains available: " + recoveryError);
 #else
+    ServiceLogStamper stamper;
+    networkServiceLog(QStringLiteral("Network service %1 starting, pid %2").arg(PROJECT_VERSION).arg(QCoreApplication::applicationPid()));
     qputenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
     const QString configPath = "/Library/Application Support/OpenConnect-GUI-KillSwitch/service.json";
     struct stat info{};
     if (::lstat(QFile::encodeName(configPath).constData(), &info) != 0 || !S_ISREG(info.st_mode)
-        || info.st_uid != 0 || (info.st_mode & 0077)) { std::fprintf(stderr, "Unsafe service configuration\n"); return 1; }
+        || info.st_uid != 0 || (info.st_mode & 0077)) { networkServiceLog("Unsafe service configuration"); return 1; }
     QFile config(configPath);
     if (!config.open(QIODevice::ReadOnly) || config.size() > 4096) return 1;
     const auto settings = QJsonDocument::fromJson(config.readAll()).object();
@@ -759,15 +1268,25 @@ static int runNetworkServiceLoop(int argc, char** argv)
     if (::chmod(bytes.constData(), 0755) != 0) return 1;
     openconnect_init_ssl();
     NetworkGuard guard({}, runtime + "/state.json", bootProtectionPath());
+    guard.setLog(networkServiceLog);
     QString error;
+    NetworkService service(&guard, uint(uid), networkServiceSocket());
+    // The control path comes first. If it cannot be opened this process exits
+    // and launchd starts another one every few seconds: each of them would
+    // install the saved block again and none could ever be told OFF.
+    if (!service.listen(error)) { networkServiceLog("Control socket is not available, firewall left untouched: " + error); return 1; }
     // A restarted service owns no old VPN worker. Remove any stale/reused utun
     // exception before accepting commands, while preserving explicit OFF.
     QString recoveryError;
     if (!guard.restoreBootProtection(recoveryError) || !guard.lockTunnel(recoveryError))
-        std::fprintf(stderr, "Cannot restore firewall; control remains available for OFF: %s\n", qPrintable(recoveryError));
-    NetworkService service(&guard, uint(uid), networkServiceSocket());
+        networkServiceLog("Cannot restore firewall; control remains available for OFF: " + recoveryError);
 #endif
-    if (!service.start(error, recoveryError)) { std::fprintf(stderr, "%s\n", qPrintable(error)); return 1; }
+    if (!service.start(error, recoveryError)) { networkServiceLog(error); return 1; }
+    {
+        const auto gateway = guard.gatewayStatus();
+        networkServiceLog(QStringLiteral("Network service ready: requested=%1 armed=%2 gateway=%3 pinned=%4 notice=%5")
+            .arg(guard.isRequested()).arg(guard.isArmed()).arg(gateway.host).arg(gateway.pinned).arg(gateway.notice));
+    }
     return app.exec();
 }
 

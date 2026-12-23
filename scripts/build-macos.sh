@@ -81,26 +81,52 @@ codesign --verify --deep --strict "$app"
 python3 "$project_dir/scripts/verify-macos-bundle.py" "$app" "$target_version"
 # Strongly bound system symbols must exist in the oldest installed SDK too.
 python3 "$project_dir/scripts/audit-macos-symbols.py" "$app" "$OCGUI_DEPS_SDK"
-sh "$project_dir/scripts/build-macos-installer.sh" "$app"
 
-stage=$(mktemp -d "$dist_dir/dmg-stage.XXXXXX")
-trap 'rm -rf "$stage"' EXIT HUP INT TERM
-cp -X "$project_dir/LICENSE.txt" "$stage/LICENSE.txt"
-cp -X "$project_dir/scripts/recover-killswitch.sh" "$stage/Recover Kill Switch.command"
-cp -X "$project_dir/scripts/clean-macos-all.sh" "$stage/Clean OpenConnect.command"
-cp -X "$project_dir/README.md" "$stage/README.md"
-cp -X "$project_dir/README.ru.md" "$stage/README.ru.md"
-cp -X "$project_dir/UPSTREAM.md" "$stage/UPSTREAM.md"
-cp -X "$project_dir/AUTHORS" "$stage/AUTHORS"
-mkdir -p "$stage/docs"
-for document in windows.md windows.ru.md windows-architecture.md macos-killswitch.md; do
-    cp -X "$project_dir/docs/$document" "$stage/docs/$document"
+# -- packages and disk images: begin (tests/installer_scripts_test.py runs this part) --
+OCGUI_DIST_DIR="$dist_dir" sh "$project_dir/scripts/build-macos-installer.sh" "$app"
+
+# make_image "" DIR: the normal disk image around the package found in DIR.
+# make_image "-<preset>" DIR: the same image around the package that carries
+# the list of servers of that preset.
+stage=
+preset_packages=
+trap 'if [ -n "$stage" ]; then rm -rf "$stage"; fi
+if [ -n "$preset_packages" ]; then rm -rf "$preset_packages"; fi' EXIT HUP INT TERM
+make_image() {
+    stage=$(mktemp -d "$dist_dir/dmg-stage.XXXXXX")
+    cp -X "$project_dir/LICENSE.txt" "$stage/LICENSE.txt"
+    cp -X "$project_dir/scripts/recover-killswitch.sh" "$stage/Recover Kill Switch.command"
+    cp -X "$project_dir/scripts/clean-macos-all.sh" "$stage/Clean OpenConnect.command"
+    cp -X "$project_dir/README.md" "$stage/README.md"
+    cp -X "$project_dir/README.ru.md" "$stage/README.ru.md"
+    cp -X "$project_dir/UPSTREAM.md" "$stage/UPSTREAM.md"
+    cp -X "$project_dir/AUTHORS" "$stage/AUTHORS"
+    mkdir -p "$stage/docs"
+    for document in windows.md windows.ru.md windows-architecture.md macos-killswitch.md; do
+        cp -X "$project_dir/docs/$document" "$stage/docs/$document"
+    done
+    cp -X "$project_dir/docs/macos-killswitch.md" "$stage/ARCHITECTURE.md"
+    cp -X "$2/OpenConnect-GUI-KillSwitch-Setup-$(uname -m)-v$release_version$1.pkg" "$stage/"
+    # Nothing a preset adds may be in the normal disk image.
+    if [ -z "$1" ]; then python3 "$project_dir/scripts/preset-builds.py" check-clean "$stage"; fi
+    image="$dist_dir/OpenConnect-GUI-KillSwitch-$(uname -m)-v$release_version$1.dmg"
+    hdiutil create -ov -volname 'OpenConnect Kill Switch' -srcfolder "$stage" \
+        -format UDZO "$image"
+    (cd "$dist_dir" && shasum -a 256 "$(basename "$image")") > "$image.sha256"
+    rm -rf "$stage"
+    stage=
+    printf '\nCreated: %s\n' "$image"
+}
+make_image "" "$dist_dir"
+# One more disk image for every presets/<name>/default-servers.json. A build
+# with a preset is one file, the disk image: its package is made in a folder of
+# its own and is kept only inside that image.
+for preset in $(python3 "$project_dir/scripts/preset-builds.py" list); do
+    preset_packages=$(mktemp -d "$dist_dir/preset-stage.XXXXXX")
+    OCGUI_DIST_DIR="$preset_packages" sh "$project_dir/scripts/build-macos-installer.sh" "$app" "$preset"
+    make_image "-$preset" "$preset_packages"
+    rm -rf "$preset_packages"
+    preset_packages=
 done
-cp -X "$project_dir/docs/macos-killswitch.md" "$stage/ARCHITECTURE.md"
-cp -X "$dist_dir/OpenConnect-GUI-KillSwitch-Setup-$(uname -m)-v$release_version.pkg" "$stage/"
-image="$dist_dir/OpenConnect-GUI-KillSwitch-$(uname -m)-v$release_version.dmg"
-hdiutil create -ov -volname 'OpenConnect Kill Switch' -srcfolder "$stage" \
-    -format UDZO "$image"
-(cd "$dist_dir" && shasum -a 256 "$(basename "$image")") > "$image.sha256"
+# -- packages and disk images: end --
 python3 "$project_dir/scripts/package-openconnect-source.py"
-printf '\nCreated: %s\n' "$image"

@@ -37,6 +37,7 @@
 #include <QHash>
 #include <QUrl>
 
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 
@@ -92,6 +93,7 @@ static void progress_vfn(void* privdata, int level, const char* fmt, ...)
 static int process_auth_form(void* privdata, struct oc_auth_form* form)
 {
     VpnInfo* vpn = static_cast<VpnInfo*>(privdata);
+    if (!vpn->authFormSeen && vpn->callbacks) vpn->callbacks->authFormSeen();
     vpn->authFormSeen = true;
     bool ok;
     QString text;
@@ -632,11 +634,19 @@ int VpnInfo::connect()
             notifyFirewallError(last_err);
             return -1;
         }
-        if (!killSwitch->prepareConnection(mUrl, last_err)) {
+        if (!killSwitch->prepareConnection(mUrl, last_err, &last_err_code)) {
             killSwitchFailed = true;
-            notifyFirewallError(last_err);
+            // Internal to the guard and the service, not a code for clients.
+            if (last_err_code == QLatin1String("verification")) last_err_code.clear();
+            if (callbacks) callbacks->failureCode(last_err_code);
+            // An unresolved gateway name is not a firewall fault: the block
+            // is intact. It reports this as its own persistent notice, or,
+            // when it still pins another gateway, has nothing to report.
+            if (last_err_code != QLatin1String("gateway-unresolved-blocked"))
+                notifyFirewallError(last_err);
             return -1;
         }
+        if (callbacks) callbacks->gatewayPrepared();
         // Keep Host/SNI/certificate validation on the original DNS name, while
         // making connection attempts exclusively to the pre-arm IP allowlist.
         openconnect_override_getaddrinfo(vpninfo, kill_switch_resolve);
@@ -702,13 +712,28 @@ int VpnInfo::connect()
     if (!applyOptions()) return -1;
 
     if (callbacks) callbacks->phase("login");
+    loginAttempted = true;
     ret = openconnect_obtain_cookie(vpninfo);
     if (ret != 0) {
         this->last_err = authFormSeen ? QObject::tr("VPN authentication did not complete.")
             : QObject::tr("Could not reach the VPN login form (TLS/network error).");
         if (!m_lastProgressError.isEmpty()) last_err += "\n" + m_lastProgressError;
+        // After the form the interface must know whether the server refused
+        // what was sent (-EPERM: the form ended with an error, HTTP 403;
+        // -EACCES: a wrong name or password; HTTP 401, which is how ocserv
+        // answers a wrong password) or the attempt was cut short (a lost
+        // connection, a bad answer, a question left unanswered): only a
+        // refusal makes it forget a remembered password. A 401 has no return
+        // value of its own: the library tries HTTP authentication, which is
+        // off, and ends with -EINVAL the first time and -ENOENT after that,
+        // so it is known by the status of the last answer.
+        if (authFormSeen)
+            last_err_code = (ret == -EPERM || ret == -EACCES || m_lastHttpStatus == 401)
+                ? QStringLiteral("auth-refused") : QStringLiteral("auth-interrupted");
         return ret;
     }
+
+    noteKillSwitchPeer();
 
     // The session cookie authenticates everything from here on. The service
     // never stores credentials, so do not keep the typed password in memory
@@ -724,6 +749,7 @@ int VpnInfo::connect()
         this->last_err = QObject::tr("Error establishing the CSTP channel");
         return ret;
     }
+    noteKillSwitchPeer(); // the server may have moved the session to another node
 
     if (callbacks) {
         // Checked before the tunnel is configured: the network script runs with
@@ -783,6 +809,18 @@ int VpnInfo::connect()
     }
 
     return 0;
+}
+
+void VpnInfo::noteKillSwitchPeer()
+{
+    if (!killSwitch) return;
+    const struct oc_ip_info* info = nullptr;
+    // gateway_addr is the peer of the last TCP connection the library made.
+    if (openconnect_get_ip_info(vpninfo, &info, nullptr, nullptr) != 0 || !info || !info->gateway_addr) return;
+    const char* name = openconnect_get_dnsname(vpninfo);
+    auto host = name ? QString::fromUtf8(name) : mUrl.host();
+    if (host.startsWith('[') && host.endsWith(']')) host = host.mid(1, host.size() - 2); // IPv6 literal
+    killSwitch->noteSessionPeer(host, quint16(openconnect_get_port(vpninfo)), QString::fromUtf8(info->gateway_addr));
 }
 
 bool VpnInfo::attachKillSwitchTunnel()
@@ -932,8 +970,12 @@ void VpnInfo::logVpncScriptOutput()
 
 void VpnInfo::recordProgress(int level, const QString& message)
 {
+    // The library reports a 200 at the debug level and every other status at
+    // the information level, so the status is taken from every line.
+    static const QRegularExpression response("^Got HTTP response: HTTP/1\\.[01] ([1-5][0-9]{2})(?:\\s|$)");
+    const auto status = response.match(message);
+    if (status.hasMatch()) m_lastHttpStatus = status.captured(1).toInt();
     if (callbacks && level > PRG_INFO) {
-        const auto status = QRegularExpression("^Got HTTP response: HTTP/1\\.[01] ([1-5][0-9]{2})(?:\\s|$)").match(message);
         if (status.hasMatch()) callbacks->progress(PRG_INFO, QString("HTTP response: %1").arg(status.captured(1)));
         return;
     }

@@ -60,6 +60,29 @@ bool bootstrapEmptyPf(QString& error)
 }
 }
 
+int restoreSavedProtection(NetworkGuard& guard, bool installer, const QString& host, QTextStream& out, QTextStream& err)
+{
+    QString error;
+    // "--installer": the package's own restore step. An update must not cut
+    // the user off: a saved ON without any gateway address, not loaded in the
+    // firewall at this moment, would block everything including the VPN.
+    bool leftOff = false;
+    const bool restored = installer
+        ? guard.restoreBootProtectionForInstaller(error, leftOff) : guard.restoreBootProtection(error);
+    if (!restored || !guard.verify(error)) {
+        err << error << '\n';
+        return 1;
+    }
+    if (leftOff)
+        out << "OPENCONNECT_KILLSWITCH_LEFT_OFF: the kill switch was saved as ON for " << host
+            << " without a gateway address and was not active; it was left OFF so that this update does not"
+               " block the network. Enable it again in the application.\n";
+    else
+        out << (guard.isArmed() ? "Boot kill switch armed; only VPN gateway and link setup are allowed\n"
+                               : "Boot protection was explicitly disabled\n");
+    return 0;
+}
+
 int runBootProtection(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
@@ -175,17 +198,14 @@ int runBootProtection(int argc, char** argv)
         out << "PASS: active PF protection matches its saved policy\n";
         return 0;
     }
-    if (!bootstrapEmptyPf(error)) {
+    // The installer does not prepare PF for a policy it is about to leave off.
+    const bool mayLeaveOff = arguments.contains("--installer") && policy.addresses.isEmpty();
+    if (!mayLeaveOff && !bootstrapEmptyPf(error)) {
         err << error << '\n';
         return 1;
     }
     NetworkGuard guard({}, "/var/run/openconnect-gui-killswitch/state.json", bootProtectionPath());
-    if (!guard.restoreBootProtection(error) || !guard.verify(error)) {
-        err << error << '\n';
-        return 1;
-    }
-    out << (guard.isArmed() ? "Boot kill switch armed; only VPN gateway and link setup are allowed\n"
-                           : "Boot protection was explicitly disabled\n");
-    return 0;
+    guard.setLog([&out](const QString& line) { out << line << '\n'; });
+    return restoreSavedProtection(guard, arguments.contains("--installer"), policy.host, out, err);
 #endif
 }

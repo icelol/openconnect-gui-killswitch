@@ -18,6 +18,7 @@
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QTemporaryFile>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QTimer>
 #ifndef Q_OS_WIN
@@ -188,11 +189,100 @@ NetworkGuard::NetworkGuard(Runner runner, QString statePath, QString bootPath, S
             if (result.exitCode) error = "Selective PF state cleanup failed";
             return result.exitCode == 0;
         }) : StatePruner(MacPfStates::prune))
-    , m_dnsLookup(dnsLookup ? std::move(dnsLookup) : DnsLookup(MacDnsBootstrap::lookup))
+    , m_dnsLookup(std::move(dnsLookup)) // empty: the built-in client, which also reports who answered
+    // Tests inject a PF runner; they must never reach the real resolver.
+    , m_systemLookup(runner ? SystemLookup([](const QString&, QString& detail) {
+            detail = QStringLiteral("no system resolver is available here");
+            return QStringList();
+        }) : SystemLookup([](const QString& host, QString& detail) {
+            const auto system = MacDnsBootstrap::systemLookup(host, 3000);
+            if (!system.addresses.isEmpty()) {
+                detail = QStringLiteral("system resolver, %1 ms").arg(system.elapsedMs);
+                return system.addresses;
+            }
+            if (system.serversAnswered) {
+                detail = QStringLiteral("the system resolver has no address for this name");
+                return QStringList();
+            }
+            // No answer at all, not "no such name": mDNSResponder can be slow
+            // right after a network change while the name servers themselves
+            // already answer. Both limits are hard ones.
+            const auto direct = MacDnsBootstrap::query(host, MacDnsBootstrap::systemServers(), 2000);
+            detail = MacDnsBootstrap::describe(direct);
+            return direct.addresses;
+        }))
     , m_dnsServers(std::move(dnsServers))
     , m_statePath(std::move(statePath))
     , m_bootPath(std::move(bootPath))
 {
+}
+
+namespace {
+const QString unconfiguredHost = QStringLiteral("unconfigured.invalid");
+// More addresses than this are never pinned: every one is a hole in the block.
+constexpr int maxPinned = 8;
+
+// Addresses still published come first, in the order experience gave them;
+// newly published ones follow, IPv4 before IPv6.
+QStringList mergeAddresses(const QStringList& known, const QStringList& fresh)
+{
+    if (fresh.isEmpty()) return known.mid(0, maxPinned);
+    QStringList result;
+    for (const auto& address : known) if (fresh.contains(address)) result << address;
+    for (const auto& address : MacDnsBootstrap::ordered(fresh)) if (!result.contains(address)) result << address;
+    return result.mid(0, maxPinned);
+}
+
+QStringList usableAddresses(const QStringList& addresses)
+{
+    QStringList result;
+    for (const auto& address : addresses) if (MacDnsBootstrap::usable(address)) result << address;
+    return MacDnsBootstrap::ordered(result).mid(0, maxPinned);
+}
+}
+
+void NetworkGuard::setSystemLookup(SystemLookup lookup) { if (lookup) m_systemLookup = std::move(lookup); }
+void NetworkGuard::setLog(Log log) { m_log = std::move(log); }
+void NetworkGuard::log(const QString& line) const { if (m_log) m_log(line); }
+
+NetworkGuard::GatewayStatus NetworkGuard::gatewayStatus() const
+{
+    QMutexLocker lock(&m_statusMutex);
+    return m_status;
+}
+
+// Called with m_mutex held after every change of the policy. The snapshot has
+// its own lock, so the status never waits for pfctl or DNS.
+void NetworkGuard::publishUnlocked()
+{
+    GatewayStatus next;
+    if (m_armed) {
+        const bool unconfigured = m_policy.host == unconfiguredHost;
+        next.host = unconfigured ? QString() : m_policy.host;
+        next.pinned = int(m_policy.addresses.size());
+        if (unconfigured) {
+            next.notice = QStringLiteral("no-gateway");
+        } else if (m_policy.addresses.isEmpty()) {
+            next.notice = QStringLiteral("gateway-unresolved");
+            next.noticeDetail = m_lookupDetail.isEmpty() ? QStringLiteral("the name has not been looked up yet") : m_lookupDetail;
+        }
+    }
+    QMutexLocker lock(&m_statusMutex);
+    if (next.notice != m_status.notice || next.host != m_status.host)
+        log(next.notice.isEmpty() ? QStringLiteral("Kill switch notice cleared: gateway=%1 pinned=%2").arg(next.host).arg(next.pinned)
+            : QStringLiteral("Kill switch notice %1: gateway=%2 %3").arg(next.notice, next.host, next.noticeDetail));
+    m_status = next;
+}
+
+NetworkGuard::Recent* NetworkGuard::recentUnlocked(const QString& host, quint16 port, bool create)
+{
+    for (auto& entry : m_recent)
+        if (entry.port == port && entry.host.compare(host, Qt::CaseInsensitive) == 0) return &entry;
+    if (!create) return nullptr;
+    if (m_recent.size() >= 4) m_recent.removeLast();
+    Recent entry; entry.host = host; entry.port = port;
+    m_recent.prepend(entry);
+    return &m_recent.first();
 }
 
 QString NetworkGuard::anchor()
@@ -257,7 +347,12 @@ QString NetworkGuard::rules(const Policy& policy, QString& error)
         "pass out quick inet6 proto icmp6 from any to { fe80::/10, ff02::/16 } icmp6-type { 133, 135, 136 } no state label \"ocgui_ks_ndp\"\n"
         "pass in quick inet6 proto icmp6 from fe80::/10 to any icmp6-type { 134, 135, 136 } no state label \"ocgui_ks_ndp\"\n");
 
-    for (const auto& ip : policy.addresses) {
+    // The order of policy.addresses is the order in which they are tried and
+    // changes with experience (demoteGatewayAddress). The rules must not
+    // change with it: they are compared with what PF has loaded.
+    auto gatewayAddresses = policy.addresses;
+    std::sort(gatewayAddresses.begin(), gatewayAddresses.end());
+    for (const auto& ip : gatewayAddresses) {
         const auto family = QHostAddress(ip).protocol() == QAbstractSocket::IPv4Protocol
             ? QStringLiteral("inet") : QStringLiteral("inet6");
         text += QStringLiteral("pass out quick %1 proto tcp from any to %2 port %3 user 0 flags S/SA keep state (if-bound) label \"ocgui_ks_gateway\"\n")
@@ -510,6 +605,7 @@ bool NetworkGuard::load(QString& error)
     m_token = token;
     m_hasTunnel = !policy.interfaceName.isEmpty();
     m_expectedRules = object.value("rules").toString();
+    publishUnlocked();
     return true;
 }
 
@@ -528,6 +624,7 @@ bool NetworkGuard::restore(QString& error)
     }
     if (!m_armed && !filterRules(actual.output).isEmpty()) {
         m_armed = true;
+        publishUnlocked();
         error = QStringLiteral("Orphaned kill switch rules found. Disable the switch to recover, then reconnect");
         return false;
     }
@@ -566,14 +663,102 @@ bool NetworkGuard::restoreBootProtection(QString& error)
     return apply(policy, true, error);
 }
 
+bool NetworkGuard::restoreBootProtectionForInstaller(QString& error, bool& leftOff)
+{
+    leftOff = false;
+    {
+        QMutexLocker lock(&m_mutex);
+        auto processLock = transaction(error);
+        if (!processLock)
+            return false;
+        Policy policy;
+        bool enabled = false;
+        if (!readBootPolicy(m_bootPath, policy, enabled, error))
+            return false;
+        const auto actual = run({"-a", anchor(), "-sr"});
+        // An update must not be the moment the network disappears. With no
+        // gateway address the block lets nothing through, the VPN included,
+        // and nothing is loaded now: the user is working on an open network
+        // and never asked for this. A block that is loaded stays loaded, and
+        // a saved ON with addresses is restored below (fail-closed).
+        if (enabled && policy.addresses.isEmpty() && !actual.exitCode && filterRules(actual.output).isEmpty()) {
+            m_requested = false;
+            leftOff = true;
+            log(QStringLiteral("Installer: saved kill switch ON for %1 has no gateway address and is not loaded; recorded OFF").arg(policy.host));
+            return disableUnlocked(error);
+        }
+    }
+    return restoreBootProtection(error);
+}
+
+// Apple's pfctl can report an absent reference as "pf: token invalid" instead
+// of exposing DIOCSTOPREF's errno. Only these known C-locale errors, or a PF
+// that is confirmed disabled, count as "already released"; permissions,
+// timeouts and other failures keep the token for a later attempt.
+bool NetworkGuard::releaseTokenUnlocked(QString& detail)
+{
+    if (m_token.isEmpty()) return true;
+    const auto released = run({"-X", m_token});
+    bool absent = released.error.contains("DIOCSTOPREF: Invalid argument")
+        || released.error.contains("DIOCSTOPREF: No such file or directory")
+        || released.error.split('\n').contains("pfctl: pf: token invalid");
+    if (!absent && released.error.contains("pf not enabled")) {
+        const auto status = run({"-s", "info"});
+        absent = !status.exitCode && status.output.contains("Status: Disabled");
+    }
+    if (released.exitCode && !absent) { detail = released.error.trimmed(); return false; }
+    m_token.clear();
+    return true;
+}
+
 bool NetworkGuard::apply(const Policy& next, bool flushStates, QString& error)
 {
     Q_UNUSED(flushStates);
+    const bool wasArmed = m_armed;
+    const bool hadToken = !m_token.isEmpty();
+    m_failedVerification = false;
+    // Existing gateway states cannot prove root ownership: only those made
+    // while this service already had the root-only policy verified are kept.
+    // That includes a session that was running when the block was enabled;
+    // it is told to reconnect instead (NetworkService).
     const bool trustedGatewayStates = m_armed && m_statesCleared
         && (m_expectedRules.contains("user = 0") || m_expectedRules.contains("user = root"));
     const auto text = rules(next, error);
     if (text.isEmpty() || !checkEnvironment(error))
         return false;
+    // The saved intent as it was, in case enabling fails before the block is
+    // loaded: such an attempt must not come back at the next boot or update.
+    Policy bootBefore;
+    bool bootEnabledBefore = false, hadBoot = false;
+    if (!m_bootPath.isEmpty() && !wasArmed) {
+        QString ignored;
+        hadBoot = readBootPolicy(m_bootPath, bootBefore, bootEnabledBefore, ignored);
+    }
+    // Enabling failed and the firewall holds none of our rules: everything
+    // goes back to "not enabled" together - the saved intent, this object,
+    // the journal and the PF reference taken by this call. Otherwise the
+    // status would say ON while the next start reads OFF and removes it.
+    const auto notEnabled = [&] {
+        if (wasArmed) return;
+        QString ignored;
+        if (!m_bootPath.isEmpty()) {
+            if (hadBoot) writeBootPolicy(m_bootPath, bootBefore, bootEnabledBefore, ignored);
+            else writeBootPolicy(m_bootPath, next, false, ignored);
+        }
+        m_armed = false;
+        m_hasTunnel = false;
+        m_statesCleared = false;
+        m_policy = {};
+        m_expectedRules.clear();
+        publishUnlocked();
+        if (!hadToken && !releaseTokenUnlocked(ignored))
+            log(QStringLiteral("Kill switch not enabled; the PF reference is kept for a later cleanup: %1").arg(ignored));
+        // A reference that could not be released stays in the journal, so OFF
+        // or the next start can release it.
+        if (!m_token.isEmpty()) save(ignored);
+        else if (QFileInfo::exists(m_statePath)) QFile::remove(m_statePath);
+        log(QStringLiteral("Kill switch not enabled, nothing was loaded: %1").arg(error));
+    };
     const auto parsed = run({"-n", "-v", "-a", anchor(), "-f", "-"}, text.toUtf8());
     const auto expected = filterRules(parsed.output);
     if (parsed.exitCode || !expected.endsWith("label \"ocgui_ks_block\"")) {
@@ -588,11 +773,14 @@ bool NetworkGuard::apply(const Policy& next, bool flushStates, QString& error)
                                .match(enabled.output + enabled.error);
         if (enabled.exitCode || !match.hasMatch()) {
             error = QStringLiteral("Cannot acquire the PF enable reference");
+            notEnabled();
             return false;
         }
         m_token = match.captured(1);
-        if (!save(error))
+        if (!save(error)) {
+            notEnabled();
             return false;
+        }
     }
     // Journal the intended state BEFORE mutation, so a crash can recover it.
     m_policy = next;
@@ -600,12 +788,26 @@ bool NetworkGuard::apply(const Policy& next, bool flushStates, QString& error)
     m_expectedRules = expected;
     m_armed = true;
     m_statesCleared = false;
-    if (!save(error))
+    publishUnlocked();
+    if (!save(error)) {
+        notEnabled();
         return false;
+    }
     const auto loaded = run({"-a", anchor(), "-f", "-"}, text.toUtf8());
     if (loaded.exitCode) {
-        error = QStringLiteral("Cannot install kill switch rules: %1").arg(loaded.error.trimmed());
-        return false;
+        // pfctl may have been killed at its time limit after the kernel took
+        // the rules. What the anchor holds decides, not the exit code.
+        const auto actual = run({"-a", anchor(), "-sr"});
+        const auto present = actual.exitCode ? QString() : filterRules(actual.output);
+        if (actual.exitCode || present != expected) {
+            error = QStringLiteral("Cannot install kill switch rules: %1").arg(loaded.error.trimmed());
+            // Confirmed empty: nothing was enabled. Unreadable or something
+            // else (the previous policy): the journal and the saved ON stay,
+            // and the next Connect or enable loads the rules again.
+            if (!actual.exitCode && present.isEmpty()) notEnabled();
+            return false;
+        }
+        log(QStringLiteral("pfctl reported a failure but the kill switch rules are loaded: %1").arg(loaded.error.trimmed()));
     }
     // Re-evaluate existing states on EVERY policy transition, including tunnel
     // removal. Delete only disallowed tuples; never globally flush PF states.
@@ -617,7 +819,9 @@ bool NetworkGuard::apply(const Policy& next, bool flushStates, QString& error)
     m_statesCleared = true;
     if (!save(error))
         return false;
-    return verifyUnlocked(error);
+    if (verifyUnlocked(error)) return true;
+    m_failedVerification = true;
+    return false;
 }
 
 QString NetworkGuard::dnsBootstrapRules(const Policy& policy, const QStringList& servers, QString& error)
@@ -636,10 +840,56 @@ QString NetworkGuard::dnsBootstrapRules(const Policy& policy, const QStringList&
     return temporary + base;
 }
 
-bool NetworkGuard::arm(const QUrl& gateway, QString& error)
+bool NetworkGuard::arm(const QUrl& gateway, QString& error, QString* code)
+{
+    QString unused;
+    QString& reason = code ? *code : unused;
+    if (armWithLookup(gateway, error, reason)) return true;
+    // This is the user's "enable", and nothing is enabled: the caller shows
+    // the switch as off. The saved intent must say the same, or an ON that
+    // could not be applied earlier would come back at the next start - with
+    // this gateway possibly still unresolved - after the user last saw OFF.
+    QMutexLocker lock(&m_mutex);
+    if (m_armed || m_bootPath.isEmpty()) return false;
+    QString ignored;
+    auto processLock = transaction(ignored);
+    Policy saved;
+    bool enabled = false;
+    if (processLock && readBootPolicy(m_bootPath, saved, enabled, ignored) && enabled
+        && writeBootPolicy(m_bootPath, saved, false, ignored))
+        log(QStringLiteral("Kill switch not enabled: the saved ON for %1 is recorded as OFF").arg(saved.host));
+    return false;
+}
+
+// Also used by Connect (prepareConnection), where a failure leaves the saved
+// intent alone: nobody gave a command, and ON is still what the user wants.
+bool NetworkGuard::armWithLookup(const QUrl& gateway, QString& error, QString& reason)
+{
+    reason.clear();
+    QMutexLocker lock(&m_mutex);
+    bool needLookup = false;
+    const bool done = armUnlocked(gateway, nullptr, error, reason, &needLookup);
+    if (!needLookup) return done;
+    // Nothing is blocked yet. Resolve the name now, over the open network and
+    // with no lock held: OFF, status and a running session are not delayed,
+    // and a name that cannot be resolved never becomes a block without a gateway.
+    const auto host = gateway.host();
+    lock.unlock();
+    QStringList resolved;
+    QString detail;
+    QElapsedTimer timer; timer.start();
+    try { resolved = usableAddresses(m_systemLookup(host, detail)); }
+    catch (...) { detail = QStringLiteral("the resolver failed"); }
+    lock.relock();
+    m_lookupDetail = detail;
+    log(QStringLiteral("Gateway lookup before enabling: host=%1 addresses=%2 total=%3 ms (%4)")
+        .arg(host).arg(resolved.size()).arg(timer.elapsed()).arg(detail));
+    return armUnlocked(gateway, &resolved, error, reason, nullptr);
+}
+
+bool NetworkGuard::armUnlocked(const QUrl& gateway, const QStringList* resolved, QString& error, QString& code, bool* needLookup)
 {
     error.clear();
-    QMutexLocker lock(&m_mutex);
     if (!m_requested) return true;
     auto processLock = transaction(error);
     if (!processLock || (!m_armed && QFile::exists(m_statePath) && !load(error))) return false;
@@ -649,51 +899,190 @@ bool NetworkGuard::arm(const QUrl& gateway, QString& error)
         || gateway.hasFragment() || gateway.port(443) < 1 || gateway.port(443) > 65535)) {
         error = "Kill switch requires a valid HTTPS VPN gateway"; return false;
     }
-    const auto host = blockOnly ? QString("unconfigured.invalid") : gateway.host();
+    const auto host = blockOnly ? unconfiguredHost : gateway.host();
     const auto port = quint16(gateway.port(443));
     const bool sameGateway = m_policy.host.compare(host, Qt::CaseInsensitive) == 0 && m_policy.port == port;
-    if (m_armed && sameGateway && (!m_policy.addresses.isEmpty() || blockOnly))
-        return verifyUnlocked(error) && save(error);
+    // Rules whose states were not cleaned yet are not protection: an earlier
+    // failure there must be retried by this call, not only by OFF and ON.
+    if (m_armed && m_statesCleared && sameGateway && (!m_policy.addresses.isEmpty() || blockOnly)) {
+        // "verification": nothing was changed, the present state could not be
+        // read back. The caller may let a later check that passes clear it.
+        if (!verifyUnlocked(error)) { code = QStringLiteral("verification"); return false; }
+        return save(error);
+    }
     Policy next;
     next.host = host; next.port = port; next.udpPorts << port;
     QHostAddress literal;
-    if (!blockOnly && literal.setAddress(host)) next.addresses << literal.toString();
+    const bool numeric = !blockOnly && literal.setAddress(host);
+    if (numeric) next.addresses << literal.toString();
     if (sameGateway && next.addresses.isEmpty()) next.addresses = m_policy.addresses;
-    if (next.addresses.isEmpty() && !m_bootPath.isEmpty()) {
+    // The saved list keeps the order experience gave it (see
+    // demoteGatewayAddress) across OFF and ON.
+    if (next.addresses.isEmpty() && !blockOnly && !m_bootPath.isEmpty()) {
         Policy cached; bool enabled; QString ignored;
         if (readBootPolicy(m_bootPath, cached, enabled, ignored)
             && cached.host.compare(host, Qt::CaseInsensitive) == 0 && cached.port == port)
             next.addresses = cached.addresses;
     }
+    // What a session resolved while the network was open is what that session
+    // is connected to: better than any new answer, and it needs no query.
+    const auto recent = blockOnly ? nullptr : recentUnlocked(host, port, false);
+    if (recent && !numeric)
+        for (const auto& address : usableAddresses(recent->addresses))
+            if (!next.addresses.contains(address)) next.addresses << address;
     if (!m_tunnel.interfaceName.isEmpty()
         && configuredTunnel(m_tunnel.interfaceName, m_tunnel.ipv4, m_tunnel.ipv6, error)) {
         next.interfaceName = m_tunnel.interfaceName;
         next.ipv4 = m_tunnel.ipv4; next.ipv6 = m_tunnel.ipv6; next.udpPorts.append(m_tunnel.udpPorts);
     }
+    error.clear();
+    if (!m_armed) {
+        // A session is running on the open network. Its peer is pinned first,
+        // so the reconnect that follows the block (the session's old
+        // connection has no state in the firewall) goes exactly there; a
+        // redirect target that is not the profile's own host becomes an
+        // endpoint of this session only.
+        for (const auto& entry : m_recent) {
+            if (!entry.live || !MacDnsBootstrap::usable(entry.peer) || blockOnly) continue;
+            if (&entry == recent) {
+                next.addresses.removeAll(entry.peer);
+                next.addresses.prepend(entry.peer);
+            } else if (next.sessionEndpoints.size() < 16) {
+                Endpoint endpoint;
+                endpoint.host = entry.host; endpoint.port = entry.port; endpoint.addresses << entry.peer;
+                endpoint.udpPorts << entry.port; endpoint.udpPorts.append(m_tunnel.udpPorts);
+                next.sessionEndpoints << endpoint;
+            }
+        }
+        if (!blockOnly && !numeric && !(recent && recent->live)) {
+            if (!resolved) {
+                if (needLookup) *needLookup = true;
+                return false; // arm() resolves without the locks and calls again
+            }
+            next.addresses = mergeAddresses(next.addresses, *resolved);
+        }
+        if (!blockOnly && next.addresses.isEmpty()) {
+            // Blocking now would cut off everything, the VPN included, with
+            // no way to learn the gateway address: leave the network as it is.
+            error = QStringLiteral("Kill switch was not enabled: the VPN gateway name could not be resolved. %1").arg(m_lookupDetail).trimmed();
+            code = QStringLiteral("gateway-unresolved-not-enabled");
+            log(QStringLiteral("Kill switch not enabled: host=%1 unresolved (%2)").arg(host, m_lookupDetail));
+            return false;
+        }
+    } else if (next.addresses.isEmpty() && resolved && !numeric && !blockOnly) {
+        next.addresses = mergeAddresses({}, *resolved);
+    }
+    next.addresses = next.addresses.mid(0, maxPinned);
+    // The block pins another gateway and nothing is known about this one. Its
+    // name is asked while the present policy stays loaded: a name that gives
+    // no address must not cost the addresses that work, in memory, in the
+    // rules or in boot.json. The lookup runs over the old policy and what
+    // follows replaces that policy as a whole, so the exceptions of the two
+    // gateways are never loaded together.
+    if (m_armed && !sameGateway && !blockOnly && next.addresses.isEmpty() && !m_policy.addresses.isEmpty()) {
+        // States that an earlier call could not clean are retried first, with
+        // the present policy: nothing is asked through an unconfirmed block.
+        if (!m_statesCleared && !apply(Policy(m_policy), true, error)) {
+            publishUnlocked();
+            if (m_failedVerification) code = QStringLiteral("verification");
+            return false;
+        }
+        const auto kept = m_policy.host;
+        const auto found = lookupGatewayUnlocked(host, error);
+        publishUnlocked();
+        if (!error.isEmpty()) return false;
+        if (!m_requested) return true;
+        if (found.isEmpty()) {
+            error = QStringLiteral("The VPN gateway name could not be resolved while the kill switch is on. %1: %2. The kill switch still pins %3.")
+                .arg(host, m_lookupDetail, kept);
+            code = QStringLiteral("gateway-unresolved-blocked");
+            log(QStringLiteral("Gateway not changed: host=%1 unresolved (%2); %3 stays pinned (%4)")
+                .arg(host, m_lookupDetail, kept).arg(m_policy.addresses.size()));
+            return false;
+        }
+        next.addresses = found;
+    }
+    const bool unchanged = m_armed && m_statesCleared && sameGateway && next.addresses == m_policy.addresses
+        && next.interfaceName == m_policy.interfaceName && next.udpPorts == m_policy.udpPorts
+        && m_policy.sessionEndpoints.isEmpty() && next.sessionEndpoints.isEmpty();
     // Install the block before doing DNS. Changing endpoints never opens the
     // ordinary network or retains the old gateway's exception.
-    if (!apply(next, true, error)) return false;
+    bool applied;
+    if (unchanged) {
+        // An anchor that no longer holds these rules (a temporary DNS
+        // exception left behind, rules removed by hand) is loaded again.
+        m_failedVerification = false;
+        applied = verifyUnlocked(error) || apply(next, true, error);
+    } else {
+        applied = apply(next, true, error);
+    }
+    publishUnlocked();
+    if (!applied) {
+        if (m_failedVerification) code = QStringLiteral("verification");
+        return false;
+    }
     if (blockOnly || !next.addresses.isEmpty()) return true;
-    next.addresses = lookupGatewayUnlocked(host, error);
-    if (!error.isEmpty()) return false;
+    // The block was already active and stays: the name is asked through the
+    // temporary root-only DNS exception. No answer is a state the user must
+    // see, not a success: nothing, the VPN included, can pass until a later
+    // Connect resolves the name.
+    const auto found = lookupGatewayUnlocked(host, error);
+    if (!error.isEmpty()) { publishUnlocked(); return false; }
     if (!m_requested) return true;
-    return next.addresses.isEmpty() ? true : apply(next, true, error);
+    if (found.isEmpty()) {
+        publishUnlocked();
+        error = QStringLiteral("The VPN gateway name could not be resolved while the kill switch is on. %1").arg(m_lookupDetail).trimmed();
+        code = QStringLiteral("gateway-unresolved-blocked");
+        return false;
+    }
+    next.addresses = found;
+    applied = apply(next, true, error);
+    publishUnlocked();
+    if (!applied && m_failedVerification) code = QStringLiteral("verification");
+    return applied;
 }
 
 QStringList NetworkGuard::lookupGatewayUnlocked(const QString& host, QString& error)
 {
     const auto servers = m_dnsServers.isEmpty() ? MacDnsBootstrap::systemServers() : m_dnsServers;
-    if (servers.isEmpty()) return {};
+    if (servers.isEmpty()) {
+        m_lookupDetail = QStringLiteral("no DNS server is configured on this network");
+        log(QStringLiteral("Gateway lookup under the block: host=%1 skipped, %2").arg(host, m_lookupDetail));
+        return {};
+    }
     const auto temporary = dnsBootstrapRules(m_policy, servers, error);
     if (temporary.isEmpty()) return {};
     const auto parsed = run({"-n", "-v", "-a", anchor(), "-f", "-"}, temporary.toUtf8());
     if (parsed.exitCode) { error = "PF rejected the temporary DNS bootstrap rules"; return {}; }
     const auto loaded = run({"-a", anchor(), "-f", "-"}, temporary.toUtf8());
-    if (loaded.exitCode) { error = "Cannot install temporary DNS bootstrap rules"; return {}; }
+    if (loaded.exitCode) {
+        // pfctl may have been killed at its time limit after the kernel took
+        // the rules: put the base rules back before giving up, or the DNS
+        // exception would stay loaded.
+        const auto base = rules(m_policy, error);
+        run({"-a", anchor(), "-f", "-"}, base.toUtf8());
+        m_statePruner(m_policy, true, error);
+        error = "Cannot install temporary DNS bootstrap rules";
+        return {};
+    }
     QString lookupError;
     QStringList addresses;
-    try { addresses = m_dnsLookup(host, servers, lookupError); }
-    catch (...) { lookupError = "DNS lookup failed"; }
+    QElapsedTimer timer; timer.start();
+    try {
+        if (m_dnsLookup) {
+            addresses = m_dnsLookup(host, servers, lookupError);
+            m_lookupDetail = QStringLiteral("%1 DNS server%2 asked, %3").arg(servers.size())
+                .arg(QLatin1String(servers.size() == 1 ? "" : "s"),
+                    QLatin1String(addresses.isEmpty() ? "no address returned" : "answered"));
+        } else {
+            const auto result = MacDnsBootstrap::query(host, servers);
+            addresses = result.addresses;
+            m_lookupDetail = MacDnsBootstrap::describe(result);
+        }
+    } catch (...) { m_lookupDetail = QStringLiteral("the DNS lookup failed"); }
+    addresses = usableAddresses(addresses);
+    log(QStringLiteral("Gateway lookup under the block: host=%1 path=root-only DNS exception servers=%2 addresses=%3 %4 ms (%5)")
+        .arg(host).arg(servers.size()).arg(addresses.size()).arg(timer.elapsed()).arg(m_lookupDetail));
     // Temporary DNS rules never enter the journal. Always restore the base
     // policy and prune DNS states before accepting a resolved endpoint.
     const auto base = rules(m_policy, error);
@@ -715,14 +1104,29 @@ bool NetworkGuard::isRequested() const
     return m_requested;
 }
 
-bool NetworkGuard::prepareConnection(const QUrl& gateway, QString& error)
+bool NetworkGuard::prepareConnection(const QUrl& gateway, QString& error, QString* code)
 {
+    QString unused;
+    QString& reason = code ? *code : unused;
+    reason.clear();
+    bool armed;
     {
         QMutexLocker lock(&m_mutex);
         m_tunnel = {};
-        if (!m_armed) { error.clear(); return true; }
+        for (auto& entry : m_recent) entry.live = false; // the previous session is over
+        armed = m_armed;
+        if (!armed && !m_requested) { error.clear(); return true; }
     }
-    return arm(gateway, error);
+    if (armWithLookup(gateway, error, reason)) return true;
+    if (!armed) {
+        // ON is saved but was never applied (PF was not ready at start, the
+        // rules were rejected, ...). The network is open and the user believes
+        // it is protected: no VPN and no pretending, say exactly that.
+        error = QStringLiteral("Kill switch is requested but is not active: %1").arg(error);
+        reason = QStringLiteral("requested-not-active");
+        log(error);
+    }
+    return false;
 }
 
 bool NetworkGuard::refreshGatewayAddresses(const QUrl& gateway, QString& error)
@@ -738,15 +1142,92 @@ bool NetworkGuard::refreshGatewayAddresses(const QUrl& gateway, QString& error)
     if (!processLock) return false;
     // A failed lookup keeps the pinned addresses; only a firewall problem
     // while removing the temporary DNS access is reported.
-    auto fresh = lookupGatewayUnlocked(host, error);
+    const auto fresh = lookupGatewayUnlocked(host, error);
     if (!error.isEmpty() || fresh.isEmpty() || !m_requested) return false;
-    auto current = m_policy.addresses;
-    std::sort(fresh.begin(), fresh.end());
-    std::sort(current.begin(), current.end());
-    if (fresh == current) return false;
+    // Only a new address is a reason to change the pin. A shorter answer (one
+    // of the two questions lost, a rotating DNS) must not shrink a working
+    // pin, and the same set in another order must not undo what was learned.
+    QStringList added;
+    for (const auto& address : fresh) if (!m_policy.addresses.contains(address)) added << address;
+    if (added.isEmpty()) return false;
     auto next = m_policy;
-    next.addresses = fresh;
-    return apply(next, true, error);
+    next.addresses = added;
+    for (const auto& address : m_policy.addresses) if (fresh.contains(address)) next.addresses << address;
+    next.addresses = next.addresses.mid(0, maxPinned);
+    log(QStringLiteral("Gateway addresses changed: host=%1 pinned=%2 (%3 new)").arg(host).arg(next.addresses.size()).arg(added.size()));
+    const bool applied = apply(next, true, error);
+    publishUnlocked();
+    return applied;
+}
+
+NetworkGuard::Candidate NetworkGuard::gatewayCandidate(const QUrl& gateway) const
+{
+    QMutexLocker lock(&m_mutex);
+    if (!m_armed || m_policy.addresses.isEmpty() || m_policy.port != gateway.port(443)
+        || m_policy.host.compare(gateway.host(), Qt::CaseInsensitive) != 0)
+        return {};
+    return {m_policy.addresses.first(), int(m_policy.addresses.size()), m_policy.addresses};
+}
+
+// The rules list every pinned address whatever the order, so reordering needs
+// no pfctl call: only the journal and the boot policy are rewritten.
+bool NetworkGuard::persistOrderUnlocked(QString& error)
+{
+    if (!save(error)) return false;
+    return m_bootPath.isEmpty() || writeBootPolicy(m_bootPath, m_policy, true, error);
+}
+
+bool NetworkGuard::demoteGatewayAddress(const QUrl& gateway, const QString& address, QString& error)
+{
+    error.clear();
+    QMutexLocker lock(&m_mutex);
+    if (!m_armed || m_policy.port != gateway.port(443) || m_policy.host.compare(gateway.host(), Qt::CaseInsensitive) != 0
+        || m_policy.addresses.size() < 2 || !m_policy.addresses.contains(address) || m_policy.addresses.last() == address)
+        return false;
+    auto processLock = transaction(error);
+    if (!processLock) return false;
+    m_policy.addresses.removeAll(address);
+    m_policy.addresses << address;
+    log(QStringLiteral("Gateway address demoted: host=%1 address=%2 next=%3").arg(m_policy.host, address, m_policy.addresses.first()));
+    return persistOrderUnlocked(error);
+}
+
+bool NetworkGuard::promoteGatewayAddress(const QUrl& gateway, const QString& address, QString& error)
+{
+    error.clear();
+    QMutexLocker lock(&m_mutex);
+    if (!m_armed || m_policy.port != gateway.port(443) || m_policy.host.compare(gateway.host(), Qt::CaseInsensitive) != 0
+        || !m_policy.addresses.contains(address) || m_policy.addresses.first() == address)
+        return false;
+    auto processLock = transaction(error);
+    if (!processLock) return false;
+    m_policy.addresses.removeAll(address);
+    m_policy.addresses.prepend(address);
+    log(QStringLiteral("Gateway address promoted: host=%1 address=%2").arg(m_policy.host, address));
+    return persistOrderUnlocked(error);
+}
+
+void NetworkGuard::noteSessionPeer(const QString& host, quint16 port, const QString& address)
+{
+    QMutexLocker lock(&m_mutex);
+    const auto peer = QHostAddress(address).toString();
+    if (host.isEmpty() || !port || !MacDnsBootstrap::usable(peer)) return;
+    auto entry = recentUnlocked(host, port, true);
+    entry->addresses.removeAll(peer);
+    entry->addresses.prepend(peer);
+    entry->peer = peer;
+    entry->live = true;
+    // The address that carried a whole login is the one to start with next time.
+    if (m_armed && m_policy.port == port && m_policy.host.compare(host, Qt::CaseInsensitive) == 0
+        && m_policy.addresses.contains(peer) && m_policy.addresses.first() != peer) {
+        QString error;
+        auto processLock = transaction(error);
+        if (!processLock) return;
+        m_policy.addresses.removeAll(peer);
+        m_policy.addresses.prepend(peer);
+        log(QStringLiteral("Gateway address promoted: host=%1 address=%2").arg(m_policy.host, peer));
+        persistOrderUnlocked(error);
+    }
 }
 
 bool NetworkGuard::armPinned(const Policy& policy, QString& error)
@@ -763,7 +1244,8 @@ bool NetworkGuard::armPinned(const Policy& policy, QString& error)
             error = QStringLiteral("A different VPN gateway is already protected");
             return false;
         }
-        return verifyUnlocked(error);
+        // States that were never cleaned are retried here as well.
+        if (m_statesCleared) return verifyUnlocked(error);
     }
     auto next = policy;
     next.interfaceName.clear();
@@ -823,6 +1305,7 @@ bool NetworkGuard::lockTunnel(QString& error)
     error.clear();
     QMutexLocker lock(&m_mutex);
     m_tunnel = {};
+    for (auto& entry : m_recent) entry.live = false; // no session owns a connection any more
     if (!m_armed)
         return true;
     auto processLock = transaction(error);
@@ -887,25 +1370,16 @@ bool NetworkGuard::disableUnlocked(QString& error)
     m_hasTunnel = false;
     m_statesCleared = false;
     m_expectedRules.clear();
-    if (!m_token.isEmpty()) {
-        const auto released = run({"-X", m_token});
-        // Apple's pfctl can report an absent reference as "pf: token invalid"
-        // instead of exposing DIOCSTOPREF's errno. The anchor was already read
-        // back as empty above. Treat only these known C-locale errors as success;
-        // permissions, timeouts and other failures retain the recovery journal.
-        bool absent = released.error.contains("DIOCSTOPREF: Invalid argument")
-            || released.error.contains("DIOCSTOPREF: No such file or directory")
-            || released.error.split('\n').contains("pfctl: pf: token invalid");
-        if (!absent && released.error.contains("pf not enabled")) {
-            const auto status = run({"-s", "info"});
-            absent = !status.exitCode && status.output.contains("Status: Disabled");
-        }
-        if (released.exitCode && !absent) {
-            save(error);
-            error = QStringLiteral("Rules removed, but the PF reference needs cleanup; retry disabling the switch: %1")
-                .arg(released.error.trimmed());
-            return false;
-        }
+    m_lookupDetail.clear();
+    publishUnlocked();
+    QString releaseError;
+    if (!releaseTokenUnlocked(releaseError)) {
+        // The anchor was already read back as empty above; only the PF
+        // reference is left, and the journal keeps it for a retry.
+        save(error);
+        error = QStringLiteral("Rules removed, but the PF reference needs cleanup; retry disabling the switch: %1")
+            .arg(releaseError);
+        return false;
     }
     m_token.clear();
     m_policy = {};
@@ -1072,7 +1546,35 @@ int NetworkGuard::resolve(const char* node, const char* service,
 {
     QMutexLocker lock(&m_mutex);
     if (!m_armed && !m_requested) {
-        lock.unlock(); return ::getaddrinfo(node, service, hints, result);
+        lock.unlock();
+        const int status = ::getaddrinfo(node, service, hints, result);
+        // Remember what an ordinary session resolved: if the block is enabled
+        // while that session runs, these addresses are pinned without asking
+        // DNS again (the answer could differ from where the session is).
+        if (status == 0 && result && *result && node) {
+            QStringList addresses;
+            for (auto entry = *result; entry; entry = entry->ai_next) {
+                char text[NI_MAXHOST] = {};
+                if (!::getnameinfo(entry->ai_addr, entry->ai_addrlen, text, sizeof(text), nullptr, 0, NI_NUMERICHOST)
+                    && MacDnsBootstrap::usable(QString::fromLatin1(text)) && !addresses.contains(QHostAddress(QString::fromLatin1(text)).toString()))
+                    addresses << QHostAddress(QString::fromLatin1(text)).toString();
+            }
+            bool valid = false;
+            const auto name = QString::fromUtf8(node);
+            auto port = service ? QString::fromLatin1(service).toUShort(&valid) : quint16(443);
+            if (service && QString::fromLatin1(service) == "https") port = 443;
+            if (port && !addresses.isEmpty() && name.size() <= 253) {
+                lock.relock();
+                auto recent = recentUnlocked(name, port, true);
+                recent->addresses = addresses.mid(0, maxPinned);
+                // A running session stays where it is whatever DNS says now.
+                if (recent->live && !recent->peer.isEmpty()) {
+                    recent->addresses.removeAll(recent->peer);
+                    recent->addresses.prepend(recent->peer);
+                }
+            }
+        }
+        return status;
     }
     if (result) *result = nullptr;
     if (!m_armed || !node) return EAI_FAIL;
@@ -1082,8 +1584,13 @@ int NetworkGuard::resolve(const char* node, const char* service,
     if (service && QString::fromLatin1(service) == "https") { port = 443; valid = true; }
     if ((service && !valid) || !port || host.size() > 253) return EAI_SERVICE;
     const auto numeric = QHostAddress(host);
-    if (port == m_policy.port && (host.compare(m_policy.host, Qt::CaseInsensitive) == 0
-            || m_policy.addresses.contains(numeric.toString())))
+    // By name the library gets ONE address, the head of the pinned list. It
+    // connects to the first address that accepts TCP and never moves on after
+    // a TLS failure, so the choice of the next address is made here (see
+    // demoteGatewayAddress) and not left to the order DNS once returned.
+    if (port == m_policy.port && host.compare(m_policy.host, Qt::CaseInsensitive) == 0)
+        return resolvePinned(m_policy.host, m_policy.addresses.mid(0, 1), node, service, hints, result);
+    if (port == m_policy.port && m_policy.addresses.contains(numeric.toString()))
         return resolvePinned(m_policy.host, m_policy.addresses, node, service, hints, result);
     for (const auto& endpoint : m_policy.sessionEndpoints)
         if (port == endpoint.port && (host.compare(endpoint.host, Qt::CaseInsensitive) == 0

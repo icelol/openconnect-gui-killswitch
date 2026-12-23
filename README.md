@@ -1,15 +1,15 @@
 # OpenConnect GUI + Kill Switch
 
-**Stable release 1.3.2 — Windows x64 and macOS Apple Silicon.**
+**Stable release 1.4.0 — Windows x64 and macOS Apple Silicon.**
 A system-wide kill switch with independent Connect/Disconnect controls.
 
 | Platform | Download | Guide |
 | --- | --- | --- |
-| Windows x64 | [Setup EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.2/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.3.2.exe) | [EN](docs/windows.md) · [RU](docs/windows.ru.md) |
-| macOS Apple Silicon, 14.4+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.2/OpenConnect-GUI-KillSwitch-arm64-v1.3.2.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.3.2/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.3.2.pkg) | [EN/RU](docs/macos-killswitch.md) |
+| Windows x64 | [Setup EXE](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.0/OpenConnect-GUI-KillSwitch-Setup-windows-x64-v1.4.0.exe) | [EN](docs/windows.md) · [RU](docs/windows.ru.md) |
+| macOS Apple Silicon, 14.4+ | [DMG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.0/OpenConnect-GUI-KillSwitch-arm64-v1.4.0.dmg) · [PKG](https://github.com/icelol/openconnect-gui-killswitch/releases/download/v1.4.0/OpenConnect-GUI-KillSwitch-Setup-arm64-v1.4.0.pkg) | [EN/RU](docs/macos-killswitch.md) |
 
-[All release files, source and SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.3.2).
-Before updating or removing on Windows, choose **Quit** in the tray menu; the window close button may only minimize it.
+[All release files, source and SHA-256](https://github.com/icelol/openconnect-gui-killswitch/releases/tag/v1.4.0).
+On Windows there is no need to quit before updating or removing: the installer closes the running application itself and opens it again after an update. The block is kept across the update.
 
 **Service health is visible in the GUI.** Authenticated status is checked every
 two seconds; the indicator shows the runtime version and response latency.
@@ -45,6 +45,7 @@ The macOS package and PF backend are described below.
 - Connection progress reaches **Help → Diagnostics**; stalled pre-login attempts time out.
 - A panel on the tray / menu-bar icon: status, server, connect and the switch without opening the window.
 - Every server and application setting is explained in plain language; OpenConnect settings (TCP keepalive, MTU, dead-peer detection, compression, client identity, cipher options) are in **Server → Server settings**.
+- The user name is remembered after a successful sign-in; the VPN password can be remembered in the system store and is read only after you confirm that you are at the computer ([details](docs/password-storage.md)).
 - Interface in English and Russian, following the system language.
 - Installer includes complete removal; the DMG includes cleanup and recovery launchers.
 

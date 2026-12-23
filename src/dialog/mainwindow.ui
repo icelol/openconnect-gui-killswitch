@@ -3,10 +3,10 @@
  <class>MainWindow</class>
  <widget class="QMainWindow" name="MainWindow">
   <property name="geometry">
-   <rect><x>0</x><y>0</y><width>440</width><height>420</height></rect>
+   <rect><x>0</x><y>0</y><width>700</width><height>460</height></rect>
   </property>
   <property name="minimumSize">
-   <size><width>400</width><height>0</height></size>
+   <size><width>620</width><height>400</height></size>
   </property>
   <property name="windowTitle">
    <string/>
@@ -15,136 +15,270 @@
    <bool>false</bool>
   </property>
   <widget class="QWidget" name="centralWidget">
-   <layout class="QVBoxLayout" name="mainLayout">
-    <property name="spacing"><number>12</number></property>
-    <property name="leftMargin"><number>20</number></property>
-    <property name="topMargin"><number>18</number></property>
-    <property name="rightMargin"><number>20</number></property>
-    <property name="bottomMargin"><number>12</number></property>
+   <layout class="QHBoxLayout" name="rootLayout">
+    <property name="spacing"><number>0</number></property>
+    <property name="leftMargin"><number>0</number></property>
+    <property name="topMargin"><number>0</number></property>
+    <property name="rightMargin"><number>0</number></property>
+    <property name="bottomMargin"><number>0</number></property>
     <item>
-     <layout class="QHBoxLayout" name="headerLayout">
-      <property name="spacing"><number>12</number></property>
-      <item>
-       <widget class="QLabel" name="iconLabel">
-        <property name="minimumSize"><size><width>44</width><height>44</height></size></property>
-        <property name="maximumSize"><size><width>44</width><height>44</height></size></property>
-        <property name="text"><string/></property>
-       </widget>
-      </item>
-      <item>
-       <layout class="QVBoxLayout" name="statusTextLayout">
-        <property name="spacing"><number>2</number></property>
-        <item>
-         <widget class="QLabel" name="statusTitleLabel"><property name="text"><string/></property></widget>
-        </item>
-        <item>
-         <widget class="QLabel" name="vpnPhaseLabel"><property name="text"><string/></property>
-          <property name="wordWrap"><bool>true</bool></property>
-         </widget>
-        </item>
-       </layout>
-      </item>
-      <item>
-       <spacer name="headerSpacer">
-        <property name="orientation"><enum>Qt::Horizontal</enum></property>
-        <property name="sizeHint" stdset="0"><size><width>10</width><height>10</height></size></property>
-       </spacer>
-      </item>
-      <item alignment="Qt::AlignTop">
-       <widget class="QToolButton" name="settingsButton">
-        <property name="text"><string/></property>
-        <property name="autoRaise"><bool>true</bool></property>
-       </widget>
-      </item>
-     </layout>
-    </item>
-    <item>
-     <layout class="QHBoxLayout" name="serverLayout">
-      <property name="spacing"><number>8</number></property>
-      <item>
-       <widget class="QComboBox" name="serverList">
-        <property name="sizePolicy">
-         <sizepolicy hsizetype="Expanding" vsizetype="Fixed"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy>
-        </property>
-        <property name="editable"><bool>true</bool></property>
-       </widget>
-      </item>
-      <item>
-       <widget class="QToolButton" name="serverListControl">
-        <property name="text"><string/></property>
-        <property name="popupMode"><enum>QToolButton::InstantPopup</enum></property>
-       </widget>
-      </item>
-     </layout>
-    </item>
-    <item>
-     <widget class="QPushButton" name="connectionButton">
-      <property name="minimumSize"><size><width>0</width><height>38</height></size></property>
-      <property name="text"><string/></property>
-      <property name="default"><bool>true</bool></property>
-     </widget>
-    </item>
-    <item>
-     <widget class="QLabel" name="vpnErrorLabel"><property name="text"><string/></property>
-      <property name="wordWrap"><bool>true</bool></property>
-      <property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property>
-     </widget>
-    </item>
-    <item>
-     <widget class="Line" name="separatorProtection"><property name="orientation"><enum>Qt::Horizontal</enum></property></widget>
-    </item>
-    <item>
-     <layout class="QHBoxLayout" name="killSwitchLayout">
-      <property name="spacing"><number>12</number></property>
-      <item>
-       <layout class="QVBoxLayout" name="killSwitchTextLayout">
-        <property name="spacing"><number>2</number></property>
-        <item>
-         <widget class="QLabel" name="killSwitchTitleLabel"><property name="text"><string/></property></widget>
-        </item>
-        <item>
-         <widget class="QLabel" name="killSwitchStatusLabel"><property name="text"><string/></property>
-          <property name="wordWrap"><bool>true</bool></property>
-         </widget>
-        </item>
-       </layout>
-      </item>
-      <item>
-       <widget class="KillSwitchToggle" name="killSwitchCheckBox">
-        <property name="sizePolicy">
-         <sizepolicy hsizetype="Fixed" vsizetype="Fixed"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy>
-        </property>
-        <property name="text"><string/></property>
-       </widget>
-      </item>
-     </layout>
-    </item>
-    <item>
-     <widget class="QPushButton" name="killSwitchOffButton"><property name="text"><string/></property></widget>
-    </item>
-    <item>
-     <widget class="Line" name="separatorDetails"><property name="orientation"><enum>Qt::Horizontal</enum></property></widget>
-    </item>
-    <item>
-     <widget class="QToolButton" name="detailsToggle">
-      <property name="text"><string/></property>
-      <property name="checkable"><bool>true</bool></property>
-      <property name="toolButtonStyle"><enum>Qt::ToolButtonTextBesideIcon</enum></property>
-      <property name="autoRaise"><bool>true</bool></property>
-      <property name="arrowType"><enum>Qt::RightArrow</enum></property>
-     </widget>
-    </item>
-    <item>
-     <widget class="QWidget" name="detailsWidget" native="true">
-      <layout class="QGridLayout" name="detailsLayout" columnstretch="0,1">
-       <property name="leftMargin"><number>4</number></property>
-       <property name="topMargin"><number>0</number></property>
+     <widget class="QFrame" name="sidebar">
+      <property name="minimumSize"><size><width>200</width><height>0</height></size></property>
+      <property name="maximumSize"><size><width>200</width><height>16777215</height></size></property>
+      <layout class="QVBoxLayout" name="sidebarLayout">
+       <property name="spacing"><number>4</number></property>
+       <property name="leftMargin"><number>0</number></property>
+       <property name="topMargin"><number>16</number></property>
        <property name="rightMargin"><number>0</number></property>
-       <property name="bottomMargin"><number>0</number></property>
-       <property name="horizontalSpacing"><number>14</number></property>
-       <property name="verticalSpacing"><number>5</number></property>
+       <property name="bottomMargin"><number>10</number></property>
+       <item>
+        <widget class="QLabel" name="serversCaptionLabel"><property name="text"><string/></property>
+         <property name="indent"><number>16</number></property>
+        </widget>
+       </item>
+       <item>
+        <widget class="ServerListView" name="serverListView">
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Expanding" vsizetype="Expanding"><horstretch>0</horstretch><verstretch>1</verstretch></sizepolicy>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QLabel" name="serversEmptyLabel"><property name="text"><string/></property>
+         <property name="sizePolicy">
+          <sizepolicy hsizetype="Preferred" vsizetype="Expanding"><horstretch>0</horstretch><verstretch>1</verstretch></sizepolicy>
+         </property>
+         <property name="wordWrap"><bool>true</bool></property>
+         <property name="margin"><number>16</number></property>
+         <property name="alignment"><set>Qt::AlignLeading|Qt::AlignLeft|Qt::AlignTop</set></property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QComboBox" name="serverList">
+         <property name="editable"><bool>true</bool></property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QFrame" name="sidebarRule">
+         <property name="minimumSize"><size><width>0</width><height>1</height></size></property>
+         <property name="maximumSize"><size><width>16777215</width><height>1</height></size></property>
+        </widget>
+       </item>
+       <item>
+        <layout class="QVBoxLayout" name="sidebarButtonsLayout">
+         <property name="spacing"><number>2</number></property>
+         <property name="leftMargin"><number>8</number></property>
+         <property name="topMargin"><number>6</number></property>
+         <property name="rightMargin"><number>8</number></property>
+         <property name="bottomMargin"><number>0</number></property>
+         <item>
+          <widget class="QPushButton" name="addServerButton"><property name="text"><string/></property>
+           <property name="flat"><bool>true</bool></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QToolButton" name="settingsButton">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Expanding" vsizetype="Fixed"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy>
+           </property>
+           <property name="text"><string/></property>
+           <property name="toolButtonStyle"><enum>Qt::ToolButtonTextBesideIcon</enum></property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+      </layout>
+     </widget>
+    </item>
+    <item>
+     <widget class="QScrollArea" name="contentScroll">
+      <property name="focusPolicy"><enum>Qt::NoFocus</enum></property>
+      <property name="frameShape"><enum>QFrame::NoFrame</enum></property>
+      <property name="horizontalScrollBarPolicy"><enum>Qt::ScrollBarAlwaysOff</enum></property>
+      <property name="widgetResizable"><bool>true</bool></property>
+     <widget class="QWidget" name="contentPane">
+      <layout class="QVBoxLayout" name="mainLayout">
+       <property name="spacing"><number>10</number></property>
+       <property name="leftMargin"><number>28</number></property>
+       <property name="topMargin"><number>18</number></property>
+       <property name="rightMargin"><number>28</number></property>
+       <property name="bottomMargin"><number>10</number></property>
+       <item alignment="Qt::AlignHCenter">
+        <widget class="PowerButton" name="connectionButton">
+         <property name="text"><string/></property>
+         <property name="default"><bool>true</bool></property>
+        </widget>
+       </item>
+       <item>
+        <layout class="QVBoxLayout" name="statusTextLayout">
+         <property name="spacing"><number>3</number></property>
+         <item>
+          <widget class="QLabel" name="statusTitleLabel"><property name="text"><string/></property>
+           <property name="alignment"><set>Qt::AlignHCenter|Qt::AlignVCenter</set></property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QLabel" name="vpnPhaseLabel"><property name="text"><string/></property>
+           <property name="wordWrap"><bool>true</bool></property>
+           <property name="alignment"><set>Qt::AlignHCenter|Qt::AlignTop</set></property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <widget class="QLineEdit" name="quickAddressEdit"/>
+       </item>
+       <item>
+        <widget class="StepIndicator" name="stepIndicator" native="true"/>
+       </item>
+       <item alignment="Qt::AlignHCenter">
+        <widget class="QPushButton" name="killSwitchOffButton"><property name="text"><string/></property></widget>
+       </item>
+       <item>
+        <widget class="RouteStrip" name="routeStrip" native="true"/>
+       </item>
+       <item>
+        <widget class="QFrame" name="errorCard">
+         <layout class="QVBoxLayout" name="errorCardLayout">
+          <property name="leftMargin"><number>12</number></property>
+          <property name="topMargin"><number>8</number></property>
+          <property name="rightMargin"><number>12</number></property>
+          <property name="bottomMargin"><number>8</number></property>
+          <item>
+           <widget class="QLabel" name="vpnErrorLabel"><property name="text"><string/></property>
+            <property name="wordWrap"><bool>true</bool></property>
+            <property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="QFrame" name="noticeCard">
+         <layout class="QVBoxLayout" name="noticeCardLayout">
+          <property name="spacing"><number>6</number></property>
+          <property name="leftMargin"><number>12</number></property>
+          <property name="topMargin"><number>8</number></property>
+          <property name="rightMargin"><number>12</number></property>
+          <property name="bottomMargin"><number>8</number></property>
+          <item>
+           <widget class="QLabel" name="noticeLabel"><property name="text"><string/></property>
+            <property name="wordWrap"><bool>true</bool></property>
+            <property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="noticeCommandLabel"><property name="text"><string/></property>
+            <property name="wordWrap"><bool>true</bool></property>
+            <property name="textInteractionFlags"><set>Qt::TextSelectableByMouse|Qt::TextSelectableByKeyboard</set></property>
+           </widget>
+          </item>
+          <item alignment="Qt::AlignLeft">
+           <widget class="QPushButton" name="noticeCopyButton"><property name="text"><string/></property></widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="Line" name="separatorProtection"><property name="orientation"><enum>Qt::Horizontal</enum></property></widget>
+       </item>
+       <item>
+        <layout class="QVBoxLayout" name="killSwitchLayout">
+         <property name="spacing"><number>2</number></property>
+         <item>
+          <layout class="QHBoxLayout" name="killSwitchRowLayout">
+           <property name="spacing"><number>12</number></property>
+           <item>
+            <widget class="QLabel" name="killSwitchTitleLabel"><property name="text"><string/></property>
+             <property name="sizePolicy">
+              <sizepolicy hsizetype="Expanding" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="KillSwitchToggle" name="killSwitchCheckBox">
+             <property name="sizePolicy">
+              <sizepolicy hsizetype="Fixed" vsizetype="Fixed"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy>
+             </property>
+             <property name="text"><string/></property>
+            </widget>
+           </item>
+          </layout>
+         </item>
+         <item>
+          <widget class="QFrame" name="killSwitchStatusFrame">
+           <layout class="QVBoxLayout" name="killSwitchStatusLayout">
+            <property name="leftMargin"><number>0</number></property>
+            <property name="topMargin"><number>0</number></property>
+            <property name="rightMargin"><number>0</number></property>
+            <property name="bottomMargin"><number>0</number></property>
+            <item>
+             <widget class="QLabel" name="killSwitchStatusLabel"><property name="text"><string/></property>
+              <property name="wordWrap"><bool>true</bool></property>
+              <property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property>
+             </widget>
+            </item>
+           </layout>
+          </widget>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <widget class="QFrame" name="confirmCard">
+         <layout class="QVBoxLayout" name="confirmCardLayout">
+          <property name="spacing"><number>8</number></property>
+          <property name="leftMargin"><number>12</number></property>
+          <property name="topMargin"><number>10</number></property>
+          <property name="rightMargin"><number>12</number></property>
+          <property name="bottomMargin"><number>10</number></property>
+          <item>
+           <widget class="QLabel" name="confirmLabel"><property name="text"><string/></property>
+            <property name="wordWrap"><bool>true</bool></property>
+           </widget>
+          </item>
+          <item>
+           <layout class="QHBoxLayout" name="confirmButtonsLayout">
+            <property name="spacing"><number>8</number></property>
+            <item>
+             <spacer name="confirmSpacer">
+              <property name="orientation"><enum>Qt::Horizontal</enum></property>
+              <property name="sizeHint" stdset="0"><size><width>10</width><height>10</height></size></property>
+             </spacer>
+            </item>
+            <item>
+             <widget class="QPushButton" name="killSwitchCancelButton"><property name="text"><string/></property></widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="killSwitchConfirmButton"><property name="text"><string/></property></widget>
+            </item>
+           </layout>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="Line" name="separatorDetails"><property name="orientation"><enum>Qt::Horizontal</enum></property></widget>
+       </item>
+       <item>
+        <widget class="QToolButton" name="detailsToggle">
+         <property name="text"><string/></property>
+         <property name="checkable"><bool>true</bool></property>
+         <property name="toolButtonStyle"><enum>Qt::ToolButtonTextBesideIcon</enum></property>
+         <property name="autoRaise"><bool>true</bool></property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QWidget" name="detailsWidget" native="true">
+         <layout class="QGridLayout" name="detailsLayout" columnstretch="0,1">
+          <property name="leftMargin"><number>4</number></property>
+          <property name="topMargin"><number>0</number></property>
+          <property name="rightMargin"><number>0</number></property>
+          <property name="bottomMargin"><number>0</number></property>
+          <property name="horizontalSpacing"><number>14</number></property>
+          <property name="verticalSpacing"><number>5</number></property>
         <item row="0" column="0">
-         <widget class="QLabel" name="ipV4LabelText"><property name="text"><string/></property></widget>
+         <widget class="QLabel" name="ipV4LabelText"><property name="text"><string/></property>
+         </widget>
         </item>
         <item row="0" column="1">
          <widget class="QLabel" name="ipV4Label"><property name="text"><string/></property>
@@ -153,7 +287,8 @@
          </widget>
         </item>
         <item row="1" column="0">
-         <widget class="QLabel" name="ipV6LabelText"><property name="text"><string/></property></widget>
+         <widget class="QLabel" name="ipV6LabelText"><property name="text"><string/></property>
+         </widget>
         </item>
         <item row="1" column="1">
          <widget class="QLabel" name="ipV6Label"><property name="text"><string/></property>
@@ -162,7 +297,8 @@
          </widget>
         </item>
         <item row="2" column="0">
-         <widget class="QLabel" name="dnsLabelText"><property name="text"><string/></property></widget>
+         <widget class="QLabel" name="dnsLabelText"><property name="text"><string/></property>
+         </widget>
         </item>
         <item row="2" column="1">
          <widget class="QLabel" name="dnsLabel"><property name="text"><string/></property>
@@ -171,7 +307,8 @@
          </widget>
         </item>
         <item row="3" column="0">
-         <widget class="QLabel" name="cipherCSTPLabelText"><property name="text"><string/></property></widget>
+         <widget class="QLabel" name="cipherCSTPLabelText"><property name="text"><string/></property>
+         </widget>
         </item>
         <item row="3" column="1">
          <widget class="QLabel" name="cipherCSTPLabel"><property name="text"><string/></property>
@@ -180,7 +317,8 @@
          </widget>
         </item>
         <item row="4" column="0">
-         <widget class="QLabel" name="cipherDTLSLabelText"><property name="text"><string/></property></widget>
+         <widget class="QLabel" name="cipherDTLSLabelText"><property name="text"><string/></property>
+         </widget>
         </item>
         <item row="4" column="1">
          <widget class="QLabel" name="cipherDTLSLabel"><property name="text"><string/></property>
@@ -189,7 +327,8 @@
          </widget>
         </item>
         <item row="5" column="0">
-         <widget class="QLabel" name="downloadLabelText"><property name="text"><string/></property></widget>
+         <widget class="QLabel" name="downloadLabelText"><property name="text"><string/></property>
+         </widget>
         </item>
         <item row="5" column="1">
          <widget class="QLabel" name="downloadLabel"><property name="text"><string/></property>
@@ -198,7 +337,8 @@
          </widget>
         </item>
         <item row="6" column="0">
-         <widget class="QLabel" name="uploadLaberText"><property name="text"><string/></property></widget>
+         <widget class="QLabel" name="uploadLaberText"><property name="text"><string/></property>
+         </widget>
         </item>
         <item row="6" column="1">
          <widget class="QLabel" name="uploadLabel"><property name="text"><string/></property>
@@ -217,17 +357,25 @@
           <property name="wordWrap"><bool>true</bool></property>
          </widget>
         </item>
+        <item row="8" column="0" colspan="2">
+         <widget class="QLabel" name="detailsEmptyLabel"><property name="text"><string/></property>
+         </widget>
+        </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <spacer name="bottomSpacer">
+         <property name="orientation"><enum>Qt::Vertical</enum></property>
+         <property name="sizeHint" stdset="0"><size><width>10</width><height>4</height></size></property>
+        </spacer>
+       </item>
+       <item>
+        <widget class="QLabel" name="serviceStatusLabel"><property name="text"><string/></property></widget>
+       </item>
       </layout>
      </widget>
-    </item>
-    <item>
-     <spacer name="bottomSpacer">
-      <property name="orientation"><enum>Qt::Vertical</enum></property>
-      <property name="sizeHint" stdset="0"><size><width>10</width><height>4</height></size></property>
-     </spacer>
-    </item>
-    <item>
-     <widget class="QLabel" name="serviceStatusLabel"><property name="text"><string/></property></widget>
+     </widget>
     </item>
    </layout>
   </widget>
@@ -235,6 +383,7 @@
    <widget class="QMenu" name="menuFile">
     <property name="title"><string/></property>
     <addaction name="actionNewProfile"/>
+    <addaction name="actionNewProfileAdvanced"/>
     <addaction name="actionEditSelectedProfile"/>
     <addaction name="actionRemoveSelectedProfile"/>
     <addaction name="separator"/>
@@ -524,6 +673,10 @@
  <layoutdefault spacing="6" margin="11"/>
  <customwidgets>
   <customwidget><class>KillSwitchToggle</class><extends>QCheckBox</extends><header>dialog/KillSwitchToggle.h</header></customwidget>
+  <customwidget><class>PowerButton</class><extends>QPushButton</extends><header>dialog/PowerButton.h</header></customwidget>
+  <customwidget><class>RouteStrip</class><extends>QWidget</extends><header>dialog/RouteStrip.h</header><container>1</container></customwidget>
+  <customwidget><class>StepIndicator</class><extends>QWidget</extends><header>dialog/StepIndicator.h</header><container>1</container></customwidget>
+  <customwidget><class>ServerListView</class><extends>QListView</extends><header>dialog/ServerListView.h</header></customwidget>
  </customwidgets>
  <resources>
   <include location="../openconnect-gui.qrc"/>

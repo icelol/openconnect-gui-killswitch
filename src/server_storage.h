@@ -126,6 +126,18 @@ public:
     QJsonObject service_options() const;
     void set_service_options(const QJsonObject& options);
 
+    // The user name of the last successful sign-in, kept so that it is not
+    // asked for again. Writes that one value of an existing profile and
+    // nothing else; a profile that does not exist is not created.
+    static bool remember_username(const QString& label, const QString& username);
+    // A mark that the password of this server is remembered in the system
+    // store of passwords (SecretStore.h). The password itself is never here.
+    static bool password_remembered(const QString& label);
+    static void set_password_remembered(const QString& label, bool remembered);
+    // The gateway as the store of passwords knows it: its host and its port.
+    // False when the text is not an address.
+    static bool gateway_endpoint(const QString& gateway, QString* host, int* port);
+
 private:
     bool m_batch_mode;
     bool m_minimize_on_connect;

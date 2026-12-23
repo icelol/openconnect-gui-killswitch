@@ -69,6 +69,13 @@ public:
     void notifyConnected(QString& dns, QString& ip, QString& ip6, QString& cstp, QString& dtls);
     void recordProgress(int level, const QString& message);
     bool authFormSeen = false;
+    // Set once the login request went out: a failure before that is local
+    // (settings, firewall) and repeating it with another address is useless.
+    bool loginAttempted = false;
+    // Contract code of the last kill switch failure, when there is one.
+    QString last_err_code;
+    // Tells the kill switch which address this session is connected to.
+    void noteKillSwitchPeer();
 
 private:
     friend class KillSwitchUiTest;
@@ -81,4 +88,6 @@ private:
     void initialize(QString name, StoredServer* ss, MainWindow* m, VpnCallbacks* callbacks);
     SOCKET cmd_fd;
     QString m_lastProgressError;
+    // Status of the latest HTTP answer the library reported, 0 before the first.
+    int m_lastHttpStatus = 0;
 };

@@ -1,0 +1,46 @@
+; Every text the Windows installer and uninstaller show by themselves, in
+; English and in Russian. Windows picks the language of the installer from the
+; language of the system. This file is UTF-8 and is included with
+; /CHARSET=UTF8, so it reads the same on a build machine of any code page.
+; Each name must have both languages (tests/installer_scripts_test.py checks).
+
+LangString SecMain ${LANG_ENGLISH} "OpenConnect and system protection"
+LangString SecMain ${LANG_RUSSIAN} "OpenConnect и системная защита"
+LangString SecStartup ${LANG_ENGLISH} "Open the window at user login"
+LangString SecStartup ${LANG_RUSSIAN} "Открывать окно при входе в систему"
+
+LangString MsgNeedsX64 ${LANG_ENGLISH} "This build requires Windows x64."
+LangString MsgNeedsX64 ${LANG_RUSSIAN} "Эта сборка работает только в Windows x64."
+LangString MsgInterfaceNotClosed ${LANG_ENGLISH} "The open OpenConnect window could not be closed. Close it and start again. The service and the protection were not changed."
+LangString MsgInterfaceNotClosed ${LANG_RUSSIAN} "Не удалось закрыть открытое окно OpenConnect. Закройте его и запустите снова. Служба и защита не изменены."
+LangString MsgServiceNotStopped ${LANG_ENGLISH} "The previous OpenConnect service could not be stopped. Start the installer again; if this repeats, restart Windows first."
+LangString MsgServiceNotStopped ${LANG_RUSSIAN} "Не удалось остановить прежнюю службу OpenConnect. Запустите установку снова; если ошибка повторится, сначала перезагрузите Windows."
+LangString MsgOwnership ${LANG_ENGLISH} "The owner of the installed files could not be set. Details are in installer.log in the program folder."
+LangString MsgOwnership ${LANG_RUSSIAN} "Не удалось назначить владельца установленных файлов. Подробности — в файле installer.log в папке программы."
+LangString MsgAccess ${LANG_ENGLISH} "Access to the installed files could not be protected. Details are in installer.log in the program folder."
+LangString MsgAccess ${LANG_RUSSIAN} "Не удалось защитить доступ к установленным файлам. Подробности — в файле installer.log в папке программы."
+LangString MsgServiceNotInstalled ${LANG_ENGLISH} "The OpenConnect service could not be installed. Details are in installer.log in the program folder."
+LangString MsgServiceNotInstalled ${LANG_RUSSIAN} "Не удалось установить службу OpenConnect. Подробности — в файле installer.log в папке программы."
+LangString MsgServiceNotReady ${LANG_ENGLISH} "The OpenConnect service was installed but does not answer. Details are in installer.log in the program folder."
+LangString MsgServiceNotReady ${LANG_RUSSIAN} "Служба OpenConnect установлена, но не отвечает. Подробности — в файле installer.log в папке программы."
+LangString MsgRulesNotRemoved ${LANG_ENGLISH} "OpenConnect could not confirm that its own network rules are removed. Nothing else was deleted."
+LangString MsgRulesNotRemoved ${LANG_RUSSIAN} "OpenConnect не смог подтвердить, что его сетевые правила удалены. Больше ничего не удалено."
+LangString MsgDataInUse ${LANG_ENGLISH} "The service and its network rules are removed, but OpenConnect data files are still in use. Start the removal again."
+LangString MsgDataInUse ${LANG_RUSSIAN} "Служба и её сетевые правила удалены, но файлы данных OpenConnect ещё заняты. Запустите удаление снова."
+LangString MsgFilesLeft ${LANG_ENGLISH} "The service and its network rules are removed, but some program files could not be deleted. Restart Windows, install OpenConnect again, then repeat the removal."
+LangString MsgFilesLeft ${LANG_RUSSIAN} "Служба и её сетевые правила удалены, но часть файлов программы удалить не удалось. Перезагрузите Windows, установите OpenConnect заново и повторите удаление."
+
+LangString StatusClosing ${LANG_ENGLISH} "Closing the open OpenConnect window..."
+LangString StatusClosing ${LANG_RUSSIAN} "Закрываем открытое окно OpenConnect…"
+LangString StatusStopping ${LANG_ENGLISH} "Stopping the previous service. The block stays as it is."
+LangString StatusStopping ${LANG_RUSSIAN} "Останавливаем прежнюю службу. Блокировка остаётся как была."
+LangString StatusProtecting ${LANG_ENGLISH} "Protecting the installed files..."
+LangString StatusProtecting ${LANG_RUSSIAN} "Защищаем установленные файлы…"
+LangString StatusService ${LANG_ENGLISH} "Installing and starting the service..."
+LangString StatusService ${LANG_RUSSIAN} "Устанавливаем и запускаем службу…"
+LangString StatusReopen ${LANG_ENGLISH} "Opening OpenConnect again..."
+LangString StatusReopen ${LANG_RUSSIAN} "Снова открываем OpenConnect…"
+LangString StatusNotReopened ${LANG_ENGLISH} "OpenConnect was not opened again. Open it from the Start menu."
+LangString StatusNotReopened ${LANG_RUSSIAN} "Открыть OpenConnect снова не удалось. Откройте его из меню «Пуск»."
+LangString StatusRemoving ${LANG_ENGLISH} "Removing the service and its network rules..."
+LangString StatusRemoving ${LANG_RUSSIAN} "Удаляем службу и её сетевые правила…"

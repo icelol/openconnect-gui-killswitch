@@ -48,14 +48,34 @@ set(${PROJECT_NAME}_SRCS
     dialog/Appearance.h
     dialog/SettingRow.h
     dialog/TrayPanel.h
+    dialog/SavedPassword.h
+    dialog/SecretPrompt.h
+    dialog/Motion.cpp
+    dialog/Motion.h
+    dialog/PowerButton.h
+    dialog/RouteStrip.h
+    dialog/StepIndicator.h
+    dialog/ServerListView.h
     NetworkGuard.h
     MacBootGuard.h
+    SecretStore.cpp
+    SecretStore.h
+    SecretStoreCompletion.h
 )
 
 if(WIN32)
     list(APPEND ${PROJECT_NAME}_SRCS NetworkGuardWin.cpp WindowsSystemService.cpp WindowsSystemService.h WindowsDnsBootstrap.cpp WindowsDnsBootstrap.h)
+    # The remembered VPN password: Credential Manager and Windows Hello.
+    list(APPEND ${PROJECT_NAME}_SRCS SecretStoreWin.cpp)
 else()
+    # The remembered VPN password: the login keychain and LocalAuthentication.
+    # Objective-C++; the C++ compiler takes a .mm file as such, so no second
+    # language is enabled for the project. The file needs ARC.
+    list(APPEND ${PROJECT_NAME}_SRCS SecretStoreMac.mm)
+    set_source_files_properties(SecretStoreMac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    # WindowsDnsBootstrap.cpp: its portable, fuzzed DNS reply parser is reused by MacDnsBootstrap.
     list(APPEND ${PROJECT_NAME}_SRCS NetworkGuardMac.cpp MacDnsBootstrap.cpp MacDnsBootstrap.h MacPfStates.cpp
+        WindowsDnsBootstrap.cpp WindowsDnsBootstrap.h
         MacPreferencesMigration.cpp MacPreferencesMigration.h MacBootGuard.cpp)
 endif()
 
@@ -159,6 +179,8 @@ else()
 endif()
 if(WIN32)
     target_link_libraries(${PROJECT_NAME} fwpuclnt iphlpapi advapi32 secur32 wtsapi32 ws2_32 ole32 shell32 uuid rpcrt4)
+    # SecretStoreWin.cpp: the system's credential prompt.
+    target_link_libraries(${PROJECT_NAME} credui)
     target_compile_definitions(${PROJECT_NAME} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 endif()
 
@@ -211,6 +233,11 @@ if(UNIX)
         target_link_libraries (${PROJECT_NAME}
             ${SECURITY_LIBRARY}
             "-framework CoreFoundation"
+            # dialog/Motion.cpp asks the system about "reduce motion".
+            objc
+            # SecretStoreMac.mm: the confirmation of the person.
+            "-framework LocalAuthentication"
+            "-framework Foundation"
         )
     endif()
 endif()

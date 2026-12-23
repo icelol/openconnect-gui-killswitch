@@ -1,5 +1,22 @@
 History of user-visible changes.
 
+## [v1.4.0](docs/releases/v1.4.0.md)
+
+- Kill switch: it is no longer turned on before the VPN server's address is known. If the name does not resolve, the block is not enabled and the network stays open; with the block already on, the window keeps the reason and the ways out on screen.
+- Kill switch: every address of the VPN server is tried in turn (up to four, 18 seconds each); the one that answered is remembered first. Before, only the first address was ever used.
+- Kill switch: the name lookup under the block asks all system DNS servers at once, repeats twice and ends within 3 seconds.
+- Kill switch: no dead ends — a failed state cleanup is retried, verification continues after a failure, a saved ON that is not active is applied on Connect, a failed enable is not kept as ON, a Connect queued behind a failed enable is refused instead of running unprotected.
+- macOS: turning the block on while the VPN is connected re-establishes the session at once without a new login; connecting to another server whose name does not resolve no longer erases the pinned addresses of the current one.
+- Installer and upgrade: a saved ON with no server address and no loaded rules is left OFF; the service opens its control channel before it restores the block.
+- Service log lines carry date and time, the reasons of block errors, every name lookup and every connection attempt.
+- `recover-killswitch.sh` treated every valid saved state as damaged; fixed.
+- Interface: two-pane window — server list on the left; a large round button with a state ring, connection steps and a "this Mac — VPN — Internet" route strip on the right; short explanatory animation with an application setting to turn it off; the tray panel restyled to match.
+- Interface: confirmation before the block is turned on with no server chosen; the real reason of a failed connection is shown with the block on; block messages in Russian that stay until the next action; a separate "no contact with the service" state with the recovery command; a lock on the tray icon while the network is blocked; a question on Quit while the block is on.
+- User name and password: the user name is remembered after a successful sign-in; the VPN password can be remembered in the system store (macOS keychain, Windows Credential Manager) and is read only after the person confirms presence (Touch ID or the password of the Mac, Windows Hello or the account password). It is sent only to the server and under the user name it was saved for, and forgotten when the server refuses it.
+- Tray icon: a single click opens the small panel, a double click the main window; "Open the window" is an ordinary button at the top of the panel; new application icon and one tray picture per state.
+- Windows installer: closes the running application itself and opens it again after an update (it used to ask and stop); no unreadable characters in the installer window; messages in English and Russian.
+- Builds with a preset list of servers: `presets/<name>/default-servers.json` gives an extra EXE for Windows and DMG for macOS; the normal installers are checked not to contain those servers.
+
 ## [v1.3.2](docs/releases/v1.3.2.md)
 
 - macOS: the main window no longer comes back empty and white after a long time in the background; clicking the Dock icon opens it.

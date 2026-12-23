@@ -16,6 +16,7 @@
 #pragma once
 
 #include "VpnOptions.h"
+#include "dialog/SavedPassword.h"
 #include "server_storage.h"
 
 #include <OcSettings.h>
@@ -87,6 +88,10 @@ inline QString import(const QString& path, int* added = nullptr)
             // Given earlier. Follow a change of address only if the user still
             // has the address we gave; anything they edited stays theirs.
             if (known != gateway && settings.value(profile).toString() == known) {
+                // A remembered password belongs to the address it was typed
+                // for. Forgotten before the new address is written: after
+                // that nothing in the interface could name the old entry.
+                SavedPassword::forget(SavedPassword::ofProfile(name));
                 settings.setValue(profile, gateway);
                 settings.setValue(marker, gateway);
             }

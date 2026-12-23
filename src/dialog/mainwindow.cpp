@@ -37,6 +37,14 @@
 #include "DefaultServers.h"
 #include "SettingRow.h"
 #include "TrayPanel.h"
+#include "Motion.h"
+#include "PowerButton.h"
+#include "RouteStrip.h"
+#include "ServerListView.h"
+#include "StepIndicator.h"
+#include "SavedPassword.h"
+#include "SecretPrompt.h"
+#include "SecretStore.h"
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
@@ -45,6 +53,16 @@
 #include <QTabWidget>
 #include <QJsonArray>
 #include <QPointer>
+#include <QHostAddress>
+#include <QRegularExpression>
+#include <QFontDatabase>
+#include <QInputDialog>
+#include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QStyle>
+#include <QStyleHints>
+#include <QWindow>
 
 extern "C" {
 #include <gnutls/gnutls.h>
@@ -114,35 +132,166 @@ static int app_loglevel_rtab[] = {
     PRG_TRACE  // [3]
 };
 
-// The service reports errors in English. Known ones are shown in the chosen
-// language; anything else is shown as received.
-static QString serviceErrorText(const QString& error)
+// The client of the service words its own failures (no service, no answer) in
+// Russian; the English interface gets them in English.
+static QString clientErrorText(const QString& error)
 {
-    if (!Lang::russian()) return error;
-    static const struct { const char* prefix; const char* russian; } known[] = {
-        {"Custom PF root rules", "Другие правила PF выполняются раньше блокировки OpenConnect. Подробности — в «Справка → Диагностика»."},
-        {"A PF rule before", "Другие правила PF выполняются раньше блокировки OpenConnect. Подробности — в «Справка → Диагностика»."},
-        {"VPN server did not complete authentication", "Сервер VPN не завершил авторизацию за 90 секунд. Принятие пароля не подтверждено."},
-        {"VPN connection timed out", "Сервер VPN не ответил на этапе соединения. Проверьте адрес сервера и настройки шифрования."},
-        {"VPN tunnel setup timed out", "Авторизация завершилась, но создание VPN-туннеля заняло слишком много времени."},
-        {"VPN authentication did not complete", "Вход в VPN не завершён."},
-        {"Could not reach the VPN login form", "Не удалось открыть страницу входа VPN-сервера (ошибка сети или TLS)."},
-        {"Error establishing the CSTP channel", "Не удалось установить VPN-соединение с сервером."},
-        {"The VPN server sent an invalid network parameter", "Сервер VPN прислал недопустимый сетевой параметр; соединение отклонено."},
-        {"Cannot create the VPN interface", "Не удалось создать сетевой интерфейс VPN. Подробности — в «Справка → Диагностика»."},
-        {"VPN server certificate validation failed", "Сертификат VPN-сервера не прошёл проверку."},
-        {"Kill switch supports direct OpenConnect connections", "Блокировка работает только с прямым соединением, без прокси."},
-        {"OpenConnect rejected one of the server settings", "OpenConnect не принял одну из настроек сервера. Проверьте «Настройки сервера»."},
-        {"Unsupported VPN option", "Служба не поддерживает одну из настроек сервера. Обновите приложение."},
-        {"Invalid value for VPN option", "Служба отклонила значение одной из настроек сервера. Проверьте «Настройки сервера»."},
-        {"Enter a valid HTTPS VPN gateway", "Укажите адрес VPN-сервера без логина, пароля и параметров, например vpn.example.com."},
-        {"VPN session is already running", "VPN-соединение уже устанавливается или установлено."},
-        {"Select a supported OpenConnect protocol", "Выберите поддерживаемый тип VPN; прокси не поддерживается."},
-        {"Cannot identify the VPN tunnel", "Не удалось определить VPN-туннель для блокировки."},
+    static const struct { const char* russian; const char* english; } known[] = {
+        {"Не подтверждена подлинность", "The identity of the system service could not be confirmed."},
+        {"Связь со службой потеряна", "The connection to the system service was lost. The state of protection is not confirmed."},
+        {"Системная служба недоступна. Установите", "The system service is not available. Install the application update."},
+        {"Служба не ответила", "The service has not answered for 6 seconds. The last known state is kept; reconnecting."},
+        {"Системная служба недоступна; сетевые", "The system service is not available; the network settings were not changed."},
+        {"Потеряна связь с системной службой", "The connection to the system service was lost."},
+        {"Слишком много ожидающих", "Too many commands are waiting for the service."},
+    };
+    for (const auto& item : known)
+        if (error.startsWith(QString::fromUtf8(item.russian))) return QString::fromLatin1(item.english);
+    return error;
+}
+
+// The service reports errors in English. Known ones are shown in the chosen
+// language; anything else is shown as received. `tail` keeps what follows the
+// known beginning (a path, the answer of pfctl) after the translated sentence.
+QString MainWindow::serviceErrorText(const QString& error)
+{
+    // The situations the service names with a code have a text of their own in both languages.
+    if (const auto coded = codeText(codeOfMessage(error), error); !coded.isEmpty()) return coded;
+    if (!Lang::russian()) return clientErrorText(error);
+    static const struct { const char* prefix; const char* russian; bool tail; } known[] = {
+        // --- the VPN session ---
+        {"Custom PF root rules", "Другие правила PF выполняются раньше блокировки OpenConnect. Подробности — в «Справка → Диагностика».", false},
+        {"A PF rule before", "Другие правила PF выполняются раньше блокировки OpenConnect. Подробности — в «Справка → Диагностика».", false},
+        {"VPN server did not complete authentication", "Сервер VPN не завершил авторизацию за 90 секунд. Принятие пароля не подтверждено.", false},
+        {"VPN connection timed out", "Сервер VPN не ответил на этапе соединения. Проверьте адрес сервера и настройки шифрования.", false},
+        {"VPN tunnel setup timed out", "Авторизация завершилась, но создание VPN-туннеля заняло слишком много времени.", false},
+        {"VPN authentication did not complete", "Вход в VPN не завершён.", false},
+        {"Could not reach the VPN login form", "Не удалось открыть страницу входа VPN-сервера (ошибка сети или TLS).", false},
+        {"Error establishing the CSTP channel", "Не удалось установить VPN-соединение с сервером.", false},
+        {"The VPN server sent an invalid network parameter", "Сервер VPN прислал недопустимый сетевой параметр; соединение отклонено.", false},
+        {"Cannot inspect VPN tunnel parameters", "Не удалось прочитать сетевые параметры, которые прислал VPN-сервер.", false},
+        {"Cannot create the VPN interface", "Не удалось создать сетевой интерфейс VPN. Подробности — в «Справка → Диагностика».", false},
+        {"VPN server certificate validation failed", "Сертификат VPN-сервера не прошёл проверку.", false},
+        {"Kill switch supports direct OpenConnect connections", "Блокировка работает только с прямым соединением, без прокси.", false},
+        {"OpenConnect rejected one of the server settings", "OpenConnect не принял одну из настроек сервера. Проверьте «Настройки сервера».", false},
+        {"Install a build whose OpenConnect library", "Библиотека OpenConnect в этой сборке не поддерживает настройки сервера. Обновите приложение.", false},
+        {"This OpenConnect TLS backend cannot apply TLS 1.2", "Эта сборка не умеет включать совместимость с TLS 1.2.", false},
+        {"Install a build with TLS 1.2", "Эта сборка не умеет включать совместимость с TLS 1.2.", false},
+        {"Error disabling DTLS", "Не удалось отключить быстрый канал (DTLS).", false},
+        {"Error setting up DTLS", "Не удалось настроить быстрый канал (DTLS).", false},
+        {"Unsupported VPN option", "Служба не поддерживает одну из настроек сервера. Обновите приложение.", false},
+        {"Unsupported VPN parameter", "Служба не принимает этот параметр VPN: скрипты, файлы и сохранённые пароли не поддерживаются.", false},
+        {"Invalid value for VPN option", "Служба отклонила значение одной из настроек сервера. Проверьте «Настройки сервера».", false},
+        {"Enter a valid HTTPS VPN gateway", "Укажите адрес VPN-сервера без логина, пароля и параметров, например vpn.example.com.", false},
+        {"VPN session is already running", "VPN-соединение уже устанавливается или установлено.", false},
+        {"Select a supported OpenConnect protocol", "Выберите поддерживаемый тип VPN; прокси не поддерживается.", false},
+        {"Cannot identify the VPN tunnel", "Не удалось определить VPN-туннель для блокировки.", false},
+        {"Disconnect the current VPN before choosing another gateway", "Сначала отключите текущий VPN, затем выберите другой сервер.", false},
+        {"No matching authentication challenge", "Этот запрос на вход уже неактуален.", false},
+        {"Diagnostics are already running", "Диагностика уже выполняется.", false},
+        {"Unsupported firewall parameter", "Служба не поняла команду блокировки. Обновите приложение.", false},
+        {"Unsupported service command", "Служба не знает такой команды. Обновите приложение.", false},
+        {"enabled must be boolean", "Служба не поняла команду блокировки. Обновите приложение.", false},
+        {"params must be an object", "Служба не поняла команду. Обновите приложение.", false},
+        // --- the kill switch on macOS (PF) ---
+        {"Cannot create the kill switch state directory", "Не удалось создать служебную папку блокировки.", false},
+        {"Kill switch state directory has unsafe ownership", "У служебной папки блокировки небезопасные права доступа. Переустановите приложение.", false},
+        {"Refusing a symbolic link for kill switch state", "Файл состояния блокировки подменён ссылкой, служба не будет его использовать. Переустановите приложение.", false},
+        {"The kill switch requires macOS", "Эта блокировка работает только в macOS.", false},
+        {"PF state management requires macOS", "Эта блокировка работает только в macOS.", false},
+        {"Cannot write ", "Не удалось записать файл состояния блокировки: ", true},
+        {"Cannot commit ", "Не удалось сохранить файл состояния блокировки: ", true},
+        {"Cannot preserve unsafe recovery metadata", "Файл восстановления блокировки небезопасен, служба его не тронула. Снимите блокировку и включите её заново.", false},
+        {"Cannot preserve damaged recovery metadata", "Файл восстановления блокировки повреждён, служба его не тронула. Снимите блокировку и включите её заново.", false},
+        {"The VPN tunnel interface is not up", "Сетевой интерфейс VPN-туннеля не поднялся.", false},
+        {"The VPN address was not configured on its interface", "Адрес VPN не назначен интерфейсу туннеля.", false},
+        {"Selective PF state cleanup failed", "Не удалось разорвать старые сетевые соединения в PF.", false},
+        {"Another instance is updating the kill switch", "Блокировку сейчас меняет другой процесс. Повторите через несколько секунд.", false},
+        {"A VPN gateway and valid port are required", "Для блокировки нужны адрес VPN-сервера и правильный порт.", false},
+        {"VPN gateway must be a literal IPv4 or IPv6 address", "Внутренняя ошибка: адрес VPN-сервера должен быть числовым (IPv4 или IPv6).", false},
+        {"Too many VPN session endpoints", "Сервер VPN назвал слишком много адресов для соединения.", false},
+        {"Invalid VPN interface or assigned tunnel address", "Недопустимое имя интерфейса VPN или адрес туннеля.", false},
+        {"Invalid DTLS", "Недопустимый порт быстрого канала (DTLS).", false},
+        {"Invalid VPN session", "Сервер VPN сообщил недопустимый адрес или порт для соединения.", false},
+        {"The active PF ruleset has no standard com.apple", "В системном брандмауэре PF нет стандартной точки подключения com.apple/*, блокировку некуда установить. Подробности — в «Справка → Диагностика».", false},
+        {"Another PF anchor runs before the kill switch", "Правила PF другой программы выполняются раньше блокировки и могут её обойти. Подробности — в «Справка → Диагностика».", false},
+        {"PF is configured to skip a network interface", "В PF настроен пропуск сетевого интерфейса (set skip): трафик через него обходил бы блокировку.", false},
+        {"Cannot inspect PF before boot protection", "Не удалось прочитать состояние PF перед восстановлением блокировки.", false},
+        {"Cannot inspect PF", "Не удалось прочитать состояние брандмауэра PF: нужны права администратора.", false},
+        {"Cisco Secure Client has active PF bypass rules", "У Cisco Secure Client есть активные правила PF в обход блокировки. Отключите Cisco Secure Client перед использованием этого VPN.", false},
+        {"Cannot read boot protection configuration", "Не удалось прочитать сохранённые настройки блокировки.", false},
+        {"Invalid boot protection configuration", "Сохранённые настройки блокировки повреждены. Снимите блокировку и включите её заново.", false},
+        {"Invalid boot VPN gateway", "В сохранённых настройках блокировки указан недопустимый адрес VPN-сервера.", false},
+        {"Cannot read kill switch recovery state", "Не удалось прочитать файл восстановления блокировки.", false},
+        {"Invalid kill switch recovery state", "Файл восстановления блокировки повреждён. Нажмите «Снять блокировку».", false},
+        {"Invalid PF recovery token", "Файл восстановления блокировки повреждён. Нажмите «Снять блокировку».", false},
+        {"Cannot read kill switch state", "Не удалось прочитать состояние блокировки: нужны права администратора.", false},
+        {"Orphaned kill switch rules found", "Найдены правила блокировки, оставшиеся от прежнего запуска. Нажмите «Снять блокировку», затем подключитесь снова.", false},
+        {"PF rejected the kill switch rules: ", "Брандмауэр PF не принял правила блокировки: ", true},
+        {"Cannot acquire the PF enable reference", "Не удалось включить брандмауэр PF.", false},
+        {"Cannot install kill switch rules: ", "Не удалось установить правила блокировки: ", true},
+        {"Cannot remove disallowed PF states; rules retained: ", "Не удалось разорвать соединения в обход VPN; правила блокировки оставлены. ", true},
+        {"Invalid system DNS server", "У системного DNS-сервера недопустимый адрес.", false},
+        {"Kill switch requires a valid HTTPS VPN gateway", "Для блокировки нужен правильный адрес VPN-сервера (https).", false},
+        {"PF rejected the temporary DNS bootstrap rules", "Брандмауэр PF не принял временное разрешение на DNS-запрос адреса VPN-сервера.", false},
+        {"Cannot install temporary DNS bootstrap rules", "Не удалось установить временное разрешение на DNS-запрос адреса VPN-сервера.", false},
+        {"DNS lookup failed", "Не удалось узнать адрес VPN-сервера: DNS-запрос завершился ошибкой.", false},
+        {"Cannot confirm removal of temporary DNS bootstrap access", "Не удалось подтвердить, что временное разрешение для DNS снято.", false},
+        {"A different VPN gateway is already protected", "Блокировка уже настроена на другой VPN-сервер. Отключитесь и выберите сервер заново.", false},
+        {"Could not remove the kill switch rules", "Не удалось удалить правила блокировки. Не считайте, что сеть открыта: повторите или запустите восстановление.", false},
+        {"Rules removed, but the PF reference needs cleanup", "Правила блокировки удалены, но PF остался включённым за приложением. Нажмите «Снять блокировку» ещё раз.", false},
+        {"Rules removed, but recovery state could not be deleted", "Правила блокировки удалены, но файл восстановления удалить не удалось.", false},
+        {"OpenConnect blocking is not confirmed OFF", "Не подтверждено, что блокировка снята. Нажмите «Снять блокировку» или откройте «Справка → Диагностика».", false},
+        {"Legacy firewall policy requires", "Правила блокировки остались от старой версии приложения. Снимите блокировку и включите её заново.", false},
+        {"Existing connection states were not cleared", "Старые сетевые соединения не были разорваны, защита не подтверждена.", false},
+        {"PF protection could not be verified", "Проверить правила блокировки в PF не удалось, защита под вопросом. Подключитесь заново или снимите блокировку.", false},
+        {"No armed kill switch state was found", "Блокировка не включена.", false},
+        {"No direct route to the VPN gateway", "Нет прямого маршрута до VPN-сервера. Отключите другие VPN-клиенты, проверьте Wi-Fi или кабель и подключитесь снова. Блокировка остаётся включённой.", false},
+        {"pfctl timed out", "Команда pfctl не ответила вовремя; состояние брандмауэра нужно проверить.", false},
+        {"No system DNS servers are available", "В системе не настроено ни одного DNS-сервера: адрес VPN-сервера узнать нечем.", false},
+        {"No usable system DNS server is configured", "В системе не настроено ни одного пригодного DNS-сервера: адрес VPN-сервера узнать нечем.", false},
+        {"The VPN host name cannot be sent in a DNS question", "Имя VPN-сервера нельзя отправить в DNS-запросе: проверьте адрес в настройках сервера.", false},
+        {"The system resolver is not available", "Системная служба имён недоступна: адрес VPN-сервера узнать нечем.", false},
+        {"The system resolver returned no address for the VPN host name", "Система не нашла адреса для имени VPN-сервера. Проверьте сеть и DNS.", false},
+        {"No address was returned", "DNS не вернул ни одного адреса VPN-сервера.", false},
+        {"VPN hostname could not be resolved", "Системные DNS-серверы не смогли назвать адрес VPN-сервера. Проверьте сеть и DNS.", false},
+        {"PF has NAT or anchors but no root hook", "В PF есть правила других программ, но нет стандартной точки подключения; служба не стала менять их настройки.", false},
+        {"Cannot initialize the empty PF ruleset", "Не удалось загрузить стандартные правила PF из /etc/pf.conf.", false},
+        {"Cannot enumerate PF states: ", "Не удалось прочитать список сетевых соединений PF: ", true},
+        {"Cannot read PF states: ", "Не удалось прочитать список сетевых соединений PF: ", true},
+        {"Unsupported macOS PF state ABI", "Эта версия macOS хранит соединения PF в незнакомом формате; соединения не тронуты. Обновите приложение.", false},
+        {"PF state table changed too quickly", "Список соединений PF менялся слишком быстро для надёжной проверки. Повторите.", false},
+        {"Cannot remove a disallowed PF state: ", "Не удалось разорвать соединение в обход VPN: ", true},
+        {"Invalid macOS PF state size", "Формат соединений PF в этой версии macOS не распознан, защита не подтверждена. Обновите приложение.", false},
+        {"Unrecognized macOS PF state", "Формат соединений PF в этой версии macOS не распознан, защита не подтверждена. Обновите приложение.", false},
+        {"Cannot open /dev/pf", "Не удалось открыть устройство брандмауэра /dev/pf.", false},
+        {"Disallowed PF states survived selective removal", "Часть соединений в обход VPN разорвать не удалось, защита не подтверждена.", false},
+        // --- the kill switch on Windows (WFP) ---
+        {"WFP ", "Сбой фильтра Windows (WFP): ", true},
+        {"Unexpected number of owned WFP filters", "Число фильтров блокировки в Windows не совпадает с ожидаемым, защита не подтверждена.", false},
+        {"VPN adapter was not found", "Сетевой адаптер VPN не найден.", false},
+        {"VPN adapter is not up", "Сетевой адаптер VPN не включился.", false},
+        {"VPN addresses were not assigned to the expected adapter", "Адреса VPN не назначены нужному адаптеру.", false},
+        {"Incomplete persistent WFP policy", "Правила блокировки в Windows установлены не полностью. Нажмите «Снять блокировку».", false},
+        {"Cannot locate System32", "Не найдена системная папка Windows.", false},
+        {"Invalid VPN endpoint address or port", "Недопустимый адрес или порт VPN-сервера.", false},
+        {"Cannot constrain the endpoint to LocalSystem", "Не удалось ограничить доступ к VPN-серверу системной службой.", false},
+        {"Unsafe WFP state directory", "У служебных файлов блокировки небезопасные права доступа. Переустановите приложение.", false},
+        {"Unsafe Windows service state", "У служебных файлов блокировки небезопасные права доступа. Переустановите приложение.", false},
+        {"Cannot persist the Windows kill switch setting: ", "Не удалось сохранить настройку блокировки: ", true},
+        {"Orphaned WFP protection found", "Найдены правила блокировки, оставшиеся от прежнего запуска. Нажмите «Снять блокировку».", false},
+        {"Cannot read Windows service state", "Не удалось прочитать файл состояния службы.", false},
+        {"Invalid Windows service state", "Файл состояния службы повреждён.", false},
+        {"Invalid saved VPN", "В сохранённых настройках блокировки недопустимый адрес или порт VPN-сервера.", false},
+        {"Invalid gateway address", "Недопустимый адрес VPN-сервера.", false},
+        {"Protection removed, but the OFF state could not be saved: ", "Блокировка снята, но сохранить это не удалось: ", true},
+        {"OpenConnect filtering is not confirmed OFF", "Не подтверждено, что блокировка снята.", false},
+        {"The complete IPv4/IPv6 policy could not be verified", "Не удалось проверить правила блокировки для IPv4 и IPv6, защита не подтверждена.", false},
     };
     for (const auto& item : known)
         if (error.startsWith(QLatin1String(item.prefix))) {
             const auto translated = QString::fromUtf8(item.russian);
+            if (item.tail) return translated + error.mid(int(qstrlen(item.prefix))).trimmed();
             // Keep the technical detail after the first sentence, if any.
             const int detail = error.indexOf(QLatin1Char('\n'));
             return detail > 0 ? translated + error.mid(detail) : translated;
@@ -150,6 +299,162 @@ static QString serviceErrorText(const QString& error)
     return error;
 }
 
+// The 1.3.3 service names these situations with a code. A service that sends
+// the same text without the code is recognised by how the text begins.
+QString MainWindow::codeOfMessage(const QString& message)
+{
+    static const struct { const char* prefix; const char* code; } texts[] = {
+        {"Kill switch was not enabled: the VPN gateway name could not be resolved", "gateway-unresolved-not-enabled"},
+        {"The VPN gateway name could not be resolved while the kill switch is on", "gateway-unresolved-blocked"},
+        {"Kill switch is requested but is not active", "requested-not-active"},
+        {"None of the ", "gateway-addresses-exhausted"},
+    };
+    for (const auto& text : texts)
+        if (message.startsWith(QLatin1String(text.prefix))) return QString::fromLatin1(text.code);
+    return {};
+}
+
+QString MainWindow::codeText(const QString& code, const QString& message)
+{
+    using Lang::t;
+    static const QStringList known{"gateway-unresolved-not-enabled", "gateway-unresolved-blocked",
+        "requested-not-active", "gateway-addresses-exhausted"};
+    if (!known.contains(code)) return {};
+    // The window words these itself, in both languages: the service says
+    // "kill switch" where the window says "the block", and adds a detail that
+    // belongs to the diagnostics.
+    if (code == QLatin1String("gateway-unresolved-not-enabled"))
+        return t("The block was not turned on: the name of the VPN server could not be resolved. The network stays open. "
+                 "Check the network and DNS, then turn the block on again.",
+            "Блокировка не включена: не удалось узнать адрес VPN-сервера по его имени. Сеть осталась открытой. "
+            "Проверьте сеть и DNS и включите блокировку ещё раз.");
+    if (code == QLatin1String("gateway-unresolved-blocked"))
+        return t("The block is on, and the name of the VPN server could not be resolved, so the VPN cannot be reached right now. "
+                 "Check the network and DNS and connect again, or turn the block off.",
+            "Блокировка включена, а адрес VPN-сервера по его имени узнать не удалось, поэтому до VPN сейчас не добраться. "
+            "Проверьте сеть и DNS и подключитесь ещё раз или снимите блокировку.");
+    if (code == QLatin1String("requested-not-active")) {
+        // "Kill switch is requested but is not active: <reason>"
+        const int colon = message.indexOf(QLatin1String("not active: "));
+        const QString reason = colon >= 0 ? message.mid(colon + 12).trimmed() : QString();
+        const QString text = t("The block should be on but is not active: the network is open.",
+            "Блокировка должна быть включена, но сейчас не действует: сеть открыта.");
+        if (reason.isEmpty()) return text;
+        return text + QLatin1Char(' ') + t("Reason: %1", "Причина: %1").arg(serviceErrorText(reason));
+    }
+    // "None of the <M> VPN gateway addresses answered."
+    static const QRegularExpression count(QStringLiteral("None of the (\\d{1,4}) "));
+    const auto match = count.match(message);
+    return match.hasMatch()
+        ? t("None of the %1 addresses of the VPN server answered. Check the network; the server may be unavailable.",
+            "Ни один из адресов VPN-сервера не ответил (проверено: %1). Проверьте сеть; возможно, сервер недоступен.")
+            .arg(match.captured(1))
+        : t("None of the addresses of the VPN server answered. Check the network; the server may be unavailable.",
+            "Ни один из адресов VPN-сервера не ответил. Проверьте сеть; возможно, сервер недоступен.");
+}
+
+// The codes above describe the block, and the block changes: the service takes
+// such a text back from its status, but nothing takes it back from the card of
+// the VPN. That card therefore says what happened to the attempt.
+QString MainWindow::attemptText(const QString& code)
+{
+    using Lang::t;
+    if (code == QLatin1String("gateway-unresolved-not-enabled"))
+        return t("The connection was not started: the block could not be turned on.",
+            "Подключение не начато: блокировку включить не удалось.");
+    if (code == QLatin1String("requested-not-active"))
+        return t("The connection was not started: the block should be on, but it was not active at that moment.",
+            "Подключение не начато: блокировка должна быть включена, но в тот момент не действовала.");
+    if (code == QLatin1String("gateway-unresolved-blocked"))
+        // The notice with the ways out is not always there: a block that still
+        // pins another gateway has nothing to report. This advice stays true.
+        return t("The connection failed: the address of the VPN server could not be found by its name. Check the network and DNS.",
+            "Подключение не удалось: адрес VPN-сервера по его имени не найден. Проверьте сеть и DNS.");
+    return {};
+}
+
+bool MainWindow::isAttemptText(const QString& text)
+{
+    if (text.isEmpty()) return false;
+    for (const auto code : {"gateway-unresolved-not-enabled", "requested-not-active", "gateway-unresolved-blocked"})
+        if (text == attemptText(QLatin1String(code))) return true;
+    return false;
+}
+
+// The reason of a failed attempt that means "nothing answered": the time limit
+// ran out, or the library could not open a connection at all.
+static bool nothingAnswered(const QString& reason)
+{
+    if (reason.startsWith(QLatin1String("VPN connection timed out"))) return true;
+    if (!reason.startsWith(QLatin1String("Could not reach the VPN login form"))) return false;
+    const QString said = reason.section(QLatin1Char('\n'), 1).trimmed(); // the last error line of the library
+    return said.isEmpty() || said.startsWith(QLatin1String("Failed to open HTTPS connection"))
+        || said.startsWith(QLatin1String("Failed to connect"));
+}
+
+QString MainWindow::vpnEventText(const QString& code, const QString& message, const QString& detail)
+{
+    using Lang::t;
+    const QString known = code.isEmpty() ? codeOfMessage(message) : code;
+    if (const auto attempt = attemptText(known); !attempt.isEmpty()) return attempt;
+    const auto coded = codeText(known, message);
+    if (known == QLatin1String("gateway-addresses-exhausted")) {
+        // Under the block the service names one failure for all the addresses
+        // it tried and sends what the last attempt said as the detail. A
+        // server that answered with a bad certificate did answer: then the
+        // detail is what happened, not "check the network".
+        if (detail.isEmpty() || nothingAnswered(detail)) return coded;
+        static const QRegularExpression count(QStringLiteral("None of the (\\d{1,4}) "));
+        const int tried = count.match(message).captured(1).toInt();
+        const QString reason = serviceErrorText(detail);
+        return tried > 1 ? reason + QLatin1Char(' ') + t("(addresses checked: %1)", "(проверено адресов: %1)").arg(tried)
+                         : reason;
+    }
+    const QString text = coded.isEmpty() ? serviceErrorText(message) : coded;
+    // The other detail: what went wrong while the service was cleaning up
+    // between two attempts. It goes on a line of its own: the message may end
+    // with a line of the library, without a full stop.
+    const QString more = detail.isEmpty() || detail == message ? QString() : serviceErrorText(detail);
+    return more.isEmpty() || more == text ? text : text + QLatin1Char('\n') + more;
+}
+
+// A label changes between an ordinary and an error look; the stylesheet picks
+// the colour by this property, so the style has to be applied again.
+static void setLabelRole(QLabel* label, const char* role)
+{
+    if (label->property("role").toString() == QLatin1String(role)) return;
+    label->setProperty("role", role);
+    label->style()->unpolish(label);
+    label->style()->polish(label);
+}
+
+namespace {
+// The preview keeps its own settings, apart from the real ones, and it has a
+// password store of its own too: one that only says what the interface shows
+// when there is a store. It keeps nothing and returns nothing, so nothing done
+// in a preview reads, writes, removes or asks for a password of the person.
+class PreviewSecretStore : public SecretStore::Backend {
+public:
+    bool available() const override { return true; }
+    QString confirmationName(bool russian) const override
+    {
+#ifdef Q_OS_WIN
+        return russian ? QStringLiteral("Windows Hello или ПИН-код") : QStringLiteral("Windows Hello or the PIN");
+#else
+        return russian ? QStringLiteral("Touch ID или пароль этого Mac") : QStringLiteral("Touch ID or the password of this Mac");
+#endif
+    }
+    bool save(const QString&, const QString&, QString*) override { return false; }
+    bool has(const QString&) const override { return present; }
+    void remove(const QString&) override { present = false; }
+    void read(const QString&, QWidget*, const QString&,
+        std::function<void(SecretStore::Result, QString, QString)> done) override
+    {
+        done(SecretStore::Result::Unavailable, {}, {});
+    }
+    bool present = false;
+};
+}
 
 MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName, NetworkGuard* guard,
     NetworkClient* service)
@@ -157,13 +462,13 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
     , ui(new Ui::MainWindow)
 {
     ui->setupUi(this);
+    if (qApp->property("previewMode").toBool()) SecretStore::setBackendForTests(std::make_shared<PreviewSecretStore>());
     m_startedAt = QDateTime::currentMSecsSinceEpoch();
     {
         OcSettings settings;
         Lang::setChoice(settings.value("Settings/language", "system").toString());
+        Motion::setPreference(settings.value("Settings/animations", true).toBool());
     }
-    setStyleSheet(Appearance::styleSheet());
-    ui->connectionButton->setProperty("primary", true);
     ui->statusTitleLabel->setProperty("role", "title");
     ui->vpnPhaseLabel->setProperty("role", "muted");
     ui->killSwitchTitleLabel->setProperty("role", "heading");
@@ -171,13 +476,93 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
     ui->vpnErrorLabel->setProperty("role", "error");
     ui->serviceStatusLabel->setProperty("role", "hint");
     ui->detailsToggle->setProperty("role", "disclosure");
+    ui->killSwitchOffButton->setProperty("role", "danger");
+    ui->killSwitchOffButton->setCursor(Qt::PointingHandCursor);
+    ui->killSwitchConfirmButton->setProperty("primary", true);
+    ui->killSwitchCancelButton->setProperty("role", "quiet");
+    ui->noticeCopyButton->setProperty("role", "quiet");
+    ui->noticeCopyButton->setCursor(Qt::PointingHandCursor);
+    // The layout keeps its distance from what is drawn: the native style
+    // reserves a margin around a push button that a styled one does not use.
+    for (auto button : {ui->killSwitchOffButton, ui->killSwitchConfirmButton, ui->killSwitchCancelButton, ui->noticeCopyButton})
+        button->setAttribute(Qt::WA_LayoutUsesWidgetRect);
+    // A command to be typed or pasted is set in a fixed-width face, apart from the prose.
+    {
+        QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        fixed.setPixelSize(11);
+        ui->noticeCommandLabel->setFont(fixed);
+        ui->noticeCommandLabel->setProperty("role", "command");
+    }
+    ui->noticeCommandLabel->hide();
+    ui->noticeCopyButton->hide();
+    connect(ui->noticeCopyButton, &QPushButton::clicked, this, [this] {
+        QGuiApplication::clipboard()->setText(recoveryCommand());
+        ui->noticeCopyButton->setText(Lang::t("Copied", "Скопировано"));
+        QTimer::singleShot(1500, this, [this] {
+            ui->noticeCopyButton->setText(Lang::t("Copy the command", "Скопировать команду"));
+        });
+    });
+    ui->detailsEmptyLabel->setProperty("role", "muted");
+    ui->killSwitchStatusFrame->setProperty("problem", false);
+    ui->detailsToggle->setIconSize(QSize(12, 12));
     for (auto label : {ui->ipV4LabelText, ui->ipV6LabelText, ui->dnsLabelText, ui->cipherCSTPLabelText,
              ui->cipherDTLSLabelText, ui->downloadLabelText, ui->uploadLaberText, ui->assignedLabelText})
         label->setProperty("role", "muted");
+    // After the roles above: the stylesheet picks its rules by them, and the
+    // widgets inside the scroll area are polished as soon as they are laid out.
+    applyStyle();
     ui->vpnErrorLabel->hide();
-    // Shown only when the switch itself could not do its job.
+    ui->errorCard->hide();
+    ui->noticeCard->hide();
+    ui->confirmCard->hide();
+    ui->stepIndicator->hide();
+    ui->quickAddressEdit->hide();
+    // On screen for as long as the network is blocked, and when the switch
+    // itself could not do its job.
     ui->killSwitchOffButton->hide();
+    {
+        QFont caption = ui->serversCaptionLabel->font();
+        caption.setLetterSpacing(QFont::AbsoluteSpacing, 0.9);
+        ui->serversCaptionLabel->setFont(caption);
+    }
+    // The selector holds the saved servers and the chosen one, as it always
+    // did; the sidebar is how it looks now. With no saved server an address is
+    // typed into the field of the right-hand pane instead.
+    ui->serverList->hide();
+    ui->serverListView->setModel(ui->serverList->model());
+    ui->serverListView->setModelColumn(ui->serverList->modelColumn());
+    connect(ui->serverListView, &ServerListView::serverActivated, this,
+        [this](const QModelIndex& index) { connectToServer(index.row()); });
+    connect(ui->serverListView, &ServerListView::menuRequested, this, &MainWindow::showServerMenu);
+    connect(ui->serverListView->selectionModel(), &QItemSelectionModel::currentChanged, this,
+        [this](const QModelIndex& current) {
+            if (!current.isValid() || current.row() == ui->serverList->currentIndex()) return;
+            // Under a running session the choice stays where it is.
+            if (ui->serverList->isEnabled()) ui->serverList->setCurrentIndex(current.row());
+            else syncServerSelection();
+        });
+    connect(ui->serverList, &QComboBox::currentIndexChanged, this, [this] {
+        syncServerSelection();
+        closeKillSwitchConfirmation(); // it was asked because no server was chosen
+    });
+    connect(ui->serverList->model(), &QAbstractItemModel::rowsInserted, this, [this] { updateServerList(); });
+    connect(ui->serverList->model(), &QAbstractItemModel::rowsRemoved, this, [this] { updateServerList(); });
+    connect(ui->serverList->model(), &QAbstractItemModel::modelReset, this, [this] { updateServerList(); });
+    connect(ui->addServerButton, &QPushButton::clicked, ui->actionNewProfile, &QAction::trigger);
+    connect(ui->quickAddressEdit, &QLineEdit::textEdited, this,
+        [this](const QString& text) { ui->serverList->setEditText(text); });
+    connect(ui->quickAddressEdit, &QLineEdit::returnPressed, this, &MainWindow::on_connectClicked, Qt::QueuedConnection);
+
     connect(ui->killSwitchOffButton, &QPushButton::clicked, this, [this] { toggleKillSwitch(false); });
+    connect(ui->killSwitchConfirmButton, &QPushButton::clicked, this, [this] {
+        closeKillSwitchConfirmation();
+        {
+            QSignalBlocker blocker(ui->killSwitchCheckBox);
+            ui->killSwitchCheckBox->setChecked(true);
+        }
+        requestKillSwitch(true);
+    });
+    connect(ui->killSwitchCancelButton, &QPushButton::clicked, this, &MainWindow::closeKillSwitchConfirmation);
     connect(ui->actionDiagnostics, &QAction::triggered, this, &MainWindow::showDiagnostics);
     connect(ui->actionLogWindow, &QAction::triggered, this, &MainWindow::showDiagnostics);
     connect(ui->actionPreferences, &QAction::triggered, this, &MainWindow::showPreferences);
@@ -185,11 +570,11 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
     connect(ui->actionMinimize, &QAction::triggered, this, &QWidget::showMinimized);
     connect(ui->detailsToggle, &QToolButton::toggled, this, [this](bool open) {
         ui->detailsWidget->setVisible(open);
-        ui->detailsToggle->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
         if (!qApp->property("previewMode").toBool()) {
             OcSettings settings;
             settings.setValue("MainWindow/details", open);
         }
+        updateDetails();
         fitWindowHeight();
     });
     {
@@ -198,19 +583,49 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
         ui->detailsWidget->setVisible(open);
         QSignalBlocker blocker(ui->detailsToggle);
         ui->detailsToggle->setChecked(open);
-        ui->detailsToggle->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
     }
+    updateDetails();
+    // The session clock: once a second, and only while someone can see it.
+    m_clock = new QTimer(this);
+    m_clock->setInterval(1000);
+    connect(m_clock, &QTimer::timeout, this, [this] { setSubtitle(m_subtitle); });
+    // Nothing keeps moving in a window nobody has touched for a minute.
+    m_idleTimer = new QTimer(this);
+    m_idleTimer->setSingleShot(true);
+    m_idleTimer->setInterval(60000);
+    connect(m_idleTimer, &QTimer::timeout, this, [this] { m_idleLong = true; updateMotion(); });
+    // A reconnection within a few seconds needs no long explanation.
+    m_serviceLostTimer = new QTimer(this);
+    m_serviceLostTimer->setSingleShot(true);
+    m_serviceLostTimer->setInterval(3000);
+    connect(m_serviceLostTimer, &QTimer::timeout, this, [this] {
+        m_serviceLostLong = m_serviceLost;
+        updateStatusHeader();
+    });
     // Clicking the Dock icon, or switching to the application while it has no
     // window on screen, brings the main window back.
     connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
-        if (state == Qt::ApplicationActive) QTimer::singleShot(0, this, &MainWindow::applicationActivated);
+        if (state == Qt::ApplicationActive) {
+            m_idleTimer->stop();
+            m_idleLong = false;
+            Motion::refresh(); // "reduce motion" may have been changed meanwhile
+            updateMotion();
+            QTimer::singleShot(0, this, &MainWindow::applicationActivated);
+        } else if (!m_idleLong && !m_idleTimer->isActive()) {
+            m_idleTimer->start();
+        }
     });
     connect(this, &MainWindow::connectionErrorChanged, this, [this](const QString& error) {
         cancelDialogsQuietly();
-        ui->vpnErrorLabel->setText(serviceErrorText(error));
-        ui->vpnErrorLabel->setVisible(!error.isEmpty());
-        fitWindowHeight();
-        Logger::instance().addMessage(serviceErrorText(error));
+        // A text about the state of the block never goes into this card: see attemptText().
+        const auto attempt = attemptText(codeOfMessage(error));
+        auto text = attempt.isEmpty() ? serviceErrorText(error) : attempt;
+        if (!m_passwordNote.isEmpty()) {
+            text += QLatin1Char('\n') + m_passwordNote;
+            m_passwordNote.clear();
+        }
+        showVpnError(text);
+        Logger::instance().addMessage(text);
     }, Qt::QueuedConnection);
 
 
@@ -292,7 +707,6 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
 #endif
 
     timer = new QTimer(this);
-    blink_timer = new QTimer(this);
     m_reconnectTimer = new QTimer(this);
     m_reconnectTimer->setSingleShot(true);
     m_reconnectTimer->setObjectName("vpnReconnectTimer");
@@ -308,6 +722,9 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
 
     connect(ui->actionQuit, &QAction::triggered,
         [=]() {
+            // The menu of the application, Cmd+Q, the tray menu and the panel
+            // all come through here.
+            if (!confirmQuitWhileBlocked()) return;
             if (m_trayIcon && m_disconnectAction->isEnabled()) {
                 quitAfterDisconnect();
             } else {
@@ -315,9 +732,6 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
             }
         });
 
-    connect(blink_timer, &QTimer::timeout,
-        this, &MainWindow::blink_ui,
-        Qt::QueuedConnection);
     connect(timer, &QTimer::timeout,
         this, &MainWindow::request_update_stats,
         Qt::QueuedConnection);
@@ -327,6 +741,9 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
     ui->serverList->setInsertPolicy(QComboBox::NoInsert);
     connect(ui->serverList->lineEdit(), &QLineEdit::textChanged,
         this, &MainWindow::refreshConnectAvailability);
+    connect(ui->serverList->lineEdit(), &QLineEdit::textChanged, this, [this](const QString& text) {
+        if (ui->serverList->count() == 0 && ui->quickAddressEdit->text() != text) ui->quickAddressEdit->setText(text);
+    });
     connect(ui->serverList->lineEdit(), &QLineEdit::returnPressed,
         this, &MainWindow::on_connectClicked,
         Qt::QueuedConnection);
@@ -352,9 +769,12 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
 
         QFileSelector selector;
         QIcon icon(selector.select(QStringLiteral(":/images/network-disconnected.png")));
-        icon.setIsMask(true);
+#ifdef Q_OS_MACOS
+        icon.setIsMask(true); // a template picture; Windows shows its own in colour
+#endif
         m_trayIcon->setIcon(icon);
-        m_trayIcon->show();
+        // A picture of the interface needs the panel, not an icon next to the clock.
+        if (!qApp->property("previewScreenshot").toBool()) m_trayIcon->show();
     } else {
         Logger::instance().addMessage(QLatin1String("System doesn't support tray icon"));
         m_trayIcon = nullptr;
@@ -450,6 +870,9 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
         }
         if (const int index = ui->serverList->findText(provisioned); !provisioned.isEmpty() && index != -1)
             ui->serverList->setCurrentIndex(index);
+        // A picture of the interface names the sample server it wants chosen.
+        if (const int index = ui->serverList->findText(qApp->property("previewServerName").toString()); index != -1)
+            ui->serverList->setCurrentIndex(index);
         if (m_killSwitch && ui->killSwitchCheckBox->isChecked()
             && !m_killSwitch->isArmed() && !qApp->property("previewMode").toBool())
             toggleKillSwitch(true);
@@ -457,16 +880,11 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
 
     // The gear opens the application settings; everything else the menu bar
     // offers is repeated at the bottom of that window.
-    ui->settingsButton->setIcon(Appearance::settingsIcon(palette().color(QPalette::WindowText)));
-    ui->settingsButton->setIconSize(QSize(20, 20));
+    ui->settingsButton->setIcon(Appearance::settingsIcon(Appearance::sidebarText()));
+    ui->settingsButton->setIconSize(QSize(16, 16));
+    ui->addServerButton->setIcon(Appearance::plusIcon(Appearance::sidebarText()));
+    ui->addServerButton->setIconSize(QSize(16, 16));
     connect(ui->settingsButton, &QToolButton::clicked, this, &MainWindow::showPreferences);
-
-    QMenu* serverProfilesMenu = new QMenu(this);
-    serverProfilesMenu->addAction(ui->actionNewProfile);
-    serverProfilesMenu->addAction(ui->actionNewProfileAdvanced);
-    serverProfilesMenu->addAction(ui->actionEditSelectedProfile);
-    serverProfilesMenu->addAction(ui->actionRemoveSelectedProfile);
-    ui->serverListControl->setMenu(serverProfilesMenu);
 
     readSettings();
     // TODO: initial app window state machine
@@ -580,55 +998,241 @@ MainWindow::MainWindow(QWidget* parent, bool useTray, const QString profileName,
 
     m_appWindowStateMachine->start();
     retranslateUi();
+    updateServerList();
     updateStatusHeader();
     fitWindowHeight();
 }
 
-// The window is a card: as tall as what it shows. Wrapped lines (an error, the
-// values from the server) change that height, which a plain size hint misses.
+// The height the window needs to show everything in the right-hand pane at its
+// present width, but never more than the screen has: what does not fit there
+// scrolls. A plain size hint misses wrapped text.
+int MainWindow::neededHeight() const
+{
+    auto layout = ui->contentPane->layout();
+    layout->activate();
+    const int width = ui->contentScroll->width();
+    const int content = layout->hasHeightForWidth() ? layout->totalHeightForWidth(width)
+                                                    : layout->totalMinimumSize().height();
+    if (content <= 0) return 0;
+    int needed = content + height() - ui->contentScroll->height();
+    if (const QScreen* display = screen()) {
+        const int frame = windowHandle() && isVisible() ? frameGeometry().height() - geometry().height() : 0;
+        needed = qMin(needed, display->availableGeometry().height() - qMax(frame, 28));
+    }
+    return qMax(needed, minimumHeight());
+}
+
+// The window is as tall as what it shows needs: it grows for wrapped lines
+// (an error, a notice, the opened details) and returns to the height it had
+// once they are gone. The height the user gives it is the height it returns
+// to; a growth of its own is the only thing it ever takes back.
 void MainWindow::fitWindowHeight()
 {
     QTimer::singleShot(0, this, [this] {
-        auto layout = ui->centralWidget->layout();
-        layout->activate();
-        const int chrome = height() - ui->centralWidget->height();
-        const int width = ui->centralWidget->width();
-        const int content = layout->hasHeightForWidth() ? layout->totalHeightForWidth(width)
-                                                        : layout->totalMinimumSize().height();
-        if (content > 0 && content + chrome != height()) resize(this->width(), content + chrome);
+        // A window that has never been on screen has no width to wrap its
+        // text at; it is fitted when it is first shown.
+        if (!m_shownOnce) return;
+        const int needed = neededHeight();
+        if (needed <= 0) return;
+        if (needed <= height()) m_acceptedNeed = 0;
+        // A scroll bar that takes room (not an overlay one) narrows the text,
+        // and the scroll area keeps such a bar until the content fits at that
+        // narrower width, where a line may wrap once more. A window that is
+        // tall enough for the full width would keep the bar for good: taking
+        // the bar away for a moment lets the area lay its content out anew.
+        const auto releaseScrollBar = [this] {
+            auto area = ui->contentScroll;
+            if (area->verticalScrollBarPolicy() != Qt::ScrollBarAsNeeded || area->viewport()->width() >= area->width()) return;
+            area->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            area->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        };
+        const int target = qMax(needed, m_restHeight);
+        if (target == height()) { releaseScrollBar(); return; }
+        // The user made the window shorter than this very content: it scrolls
+        // until there is more to show than there was then.
+        if (target > height() && needed <= m_acceptedNeed) return;
+        if (target < height() && !m_grown) return;
+        m_fitTarget = target;
+        m_grown = target > m_restHeight;
+        resize(this->width(), target);
+        releaseScrollBar();
     });
 }
 
-QWidget* MainWindow::previewView(const QString& name)
+void MainWindow::resizeEvent(QResizeEvent* event)
+{
+    QMainWindow::resizeEvent(event);
+    const bool widthChanged = width() != m_lastWidth;
+    if (widthChanged) {
+        m_lastWidth = width();
+        // In a wide window the column of the right-hand pane keeps a width
+        // that is comfortable to read and stays in the middle.
+        const int side = qMax(28, (width() - ui->sidebar->maximumWidth() - 560) / 2);
+        auto margins = ui->mainLayout->contentsMargins();
+        if (margins.left() != side) {
+            margins.setLeft(side); margins.setRight(side);
+            ui->mainLayout->setContentsMargins(margins);
+        }
+    }
+    if (!m_shownOnce) return;
+    if (event->size().height() != event->oldSize().height() && event->size().height() != m_fitTarget) {
+        // Not a height of our making: the user's, and the one to return to.
+        m_restHeight = height();
+        m_grown = false;
+        const int needed = neededHeight();
+        m_acceptedNeed = needed > height() ? needed : 0;
+    }
+    // Another width wraps the text differently.
+    if (widthChanged) fitWindowHeight();
+}
+
+// The stylesheet carries a few fixed colours that differ between light and
+// dark appearance, so it follows the system appearance.
+void MainWindow::applyStyle()
+{
+    const bool dark = Appearance::isDark(qApp->palette());
+    if (m_styleApplied && dark == m_darkStyle) return;
+    m_styleApplied = true;
+    m_darkStyle = dark;
+    setStyleSheet(Appearance::styleSheet(dark));
+    if (m_trayPanel) m_trayPanel->setStyleSheet(Appearance::styleSheet(dark));
+    updateDetails(); // the mark of the details line is drawn in a colour of the appearance
+}
+
+void MainWindow::changeEvent(QEvent* event)
+{
+    QMainWindow::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::ThemeChange
+        || event->type() == QEvent::ApplicationPaletteChange)
+        QTimer::singleShot(0, this, &MainWindow::applyStyle);
+    else if (event->type() == QEvent::WindowStateChange)
+        updateMotion();
+}
+
+void MainWindow::showEvent(QShowEvent* event)
+{
+    QMainWindow::showEvent(event);
+    if (!m_shownOnce) {
+        m_shownOnce = true;
+        m_restHeight = height();
+    }
+    fitWindowHeight();
+    updateMotion();
+}
+
+void MainWindow::hideEvent(QHideEvent* event)
+{
+    QMainWindow::hideEvent(event);
+    updateMotion();
+}
+
+bool MainWindow::motionRunning() const
+{
+    return Motion::enabled() && isVisible() && !isMinimized() && !m_idleLong;
+}
+
+// One place decides whether anything may move or tick. The application spends
+// days as an icon next to the clock: a hidden or minimised window, or one that
+// has not been used for a while, runs no animation and no timer of its own.
+void MainWindow::updateMotion()
+{
+    const bool window = motionRunning();
+    ui->connectionButton->setMotion(window);
+    ui->routeStrip->setMotion(window);
+    ui->serverListView->setMotion(window);
+    const bool panel = m_trayPanel && m_trayPanel->isVisible();
+    if (m_trayPanel) m_trayPanel->action->setMotion(panel && Motion::enabled());
+    const bool clock = m_shownStatus == STATUS_CONNECTED && ((isVisible() && !isMinimized()) || panel);
+    if (clock && !m_clock->isActive()) { setSubtitle(m_subtitle); m_clock->start(); }
+    else if (!clock) m_clock->stop();
+}
+
+QStringList MainWindow::previewViews()
+{
+    return {"off", "main", "connecting", "connected", "details", "disconnecting", "blocked", "blocked-connecting",
+        "blocked-no-gateway", "blocked-unresolved", "blocked-details", "error", "error-killswitch", "unreachable",
+        "starting", "confirm", "empty", "panel", "panel-off", "panel-connecting", "panel-blocked", "panel-confirm",
+        "panel-error", "panel-unreachable", "server", "server-password", "password", "password-forgotten",
+        "preferences", "diagnostics"};
+}
+
+static QString authTitle(const QString& title);
+
+// What the service would report in each state. The preview feeds this to the
+// same code that handles the real service, so a picture cannot show a state
+// the window would never be in.
+QJsonObject MainWindow::previewStatus(const QString& view, int step) const
+{
+    StoredServer profile;
+    QString name = ui->serverList->currentText();
+    QString host = QStringLiteral("vpn.example.com");
+    if (!name.isEmpty() && profile.load(name)) {
+        const QString gateway = profile.get_server_gateway();
+        host = QUrl(gateway.contains("://") ? gateway : "https://" + gateway).host();
+    }
+    QJsonObject firewall{{"requested", false}, {"armed", false}, {"verified", true}, {"busy", false},
+        {"recoveryRequired", false}, {"tunnel", false}, {"error", ""}, {"errorAction", ""},
+        {"gatewayHost", ""}, {"gatewayPinned", 0}, {"notice", ""}, {"noticeDetail", ""}, {"errorCode", ""}};
+    QJsonObject vpn{{"state", "disconnected"}, {"phaseElapsedMs", "0"}};
+    const auto arm = [&](bool tunnel, int pinned) {
+        firewall.insert("requested", true); firewall.insert("armed", true); firewall.insert("tunnel", tunnel);
+        firewall.insert("gatewayHost", host); firewall.insert("gatewayPinned", pinned);
+    };
+    if (view == "connected" || view == "details" || view == "panel") {
+        arm(true, 2);
+        vpn = {{"state", "connected"}, {"phaseElapsedMs", "4354000"}, {"ip", "10.20.4.17"}, {"dns", "10.20.0.2"},
+            {"cstp", "TLS 1.3 · AES-256-GCM"}, {"dtls", "DTLS 1.2 · AES-256-GCM"},
+            {"server", QJsonObject{{"mtu", 1406}, {"dpd", 60}, {"keepalive", 300}, {"routes", 0}}}};
+    } else if (view == "disconnecting") {
+        arm(true, 2);
+        vpn = {{"state", "disconnecting"}, {"phase", "cancelling"}, {"phaseElapsedMs", "1000"}};
+    } else if (view == "connecting" || view == "panel-connecting" || view == "blocked-connecting") {
+        arm(false, 3);
+        static const char* phases[] = {"preparing", "login", "credentials", "tunnel"};
+        vpn = {{"state", "connecting"}, {"phase", phases[qBound(1, step, 4) - 1]}, {"phaseElapsedMs", "4000"}};
+        if (qBound(1, step, 4) == 2) { vpn.insert("attempt", 2); vpn.insert("attempts", 3); }
+    } else if (view == "blocked" || view == "panel-blocked") {
+        arm(false, 2);
+    } else if (view == "blocked-no-gateway") {
+        arm(false, 0);
+        firewall.insert("gatewayHost", ""); firewall.insert("notice", "no-gateway");
+    } else if (view == "blocked-unresolved" || view == "blocked-details") {
+        arm(false, 0);
+        firewall.insert("notice", "gateway-unresolved");
+        firewall.insert("noticeDetail", "3 DNS servers asked, none answered");
+    } else if (view == "error-killswitch") {
+        firewall.insert("error", "Kill switch was not enabled: the VPN gateway name could not be resolved. "
+            "3 DNS servers asked, none answered");
+        firewall.insert("errorCode", "gateway-unresolved-not-enabled"); firewall.insert("errorAction", "enable");
+    }
+    return {{"schema", 1}, {"service", QJsonObject{{"version", PROJECT_VERSION}, {"pid", "412"}, {"uptimeMs", "86400000"}}},
+        {"firewall", firewall}, {"vpn", vpn}};
+}
+
+QWidget* MainWindow::previewView(const QString& name, int step, const QString& errorText, const QString& errorDetail)
 {
     if (!qApp->property("previewMode").toBool()) return this;
-    if (name == "details" || name == "connected" || name == "panel") {
-        ip = QStringLiteral("10.20.4.17"); dns = QStringLiteral("10.20.0.2");
-        cstp_cipher = QStringLiteral("TLS 1.3 · AES-256-GCM"); dtls_cipher = QStringLiteral("DTLS 1.2 · AES-256-GCM");
-        changeStatus(STATUS_CONNECTING);
-        changeStatus(STATUS_CONNECTED);
-        statsChanged(QStringLiteral("22 MB"), QStringLiteral("184 MB"), dtls_cipher);
-        ui->vpnPhaseLabel->setText(ui->serverList->currentText() + QStringLiteral(" · ") + ip);
-        ui->assignedLabel->setText(QStringLiteral("MTU 1406 · ") + Lang::t("link check every %1 s", "проверка связи каждые %1 с").arg(60)
-            + QStringLiteral(" · ") + Lang::t("keepalive %1 s", "keepalive %1 с").arg(300)
-            + QStringLiteral(" · ") + Lang::t("all traffic through the VPN", "весь трафик через VPN"));
-        ui->killSwitchStatusLabel->setText(Lang::t("On — the network is reachable only through this VPN.",
-            "Включено — сеть доступна только через этот VPN."));
-        ui->killSwitchCheckBox->setEnabled(true);
-        ui->killSwitchCheckBox->setChecked(true);
-        ui->connectionButton->setEnabled(true);
-        m_serviceResponding = true;
-        updateServiceIndicator();
-        if (name != "connected") ui->detailsToggle->setChecked(true);
-        updateStatusHeader();
-        fitWindowHeight();
+    // Every view is drawn as on a computer that can keep a password, with a
+    // sample store of its own (see PreviewSecretStore) - whatever the view
+    // shows, and whatever store was in use before.
+    auto store = std::make_shared<PreviewSecretStore>();
+    SecretStore::setBackendForTests(store);
+    if (name == "password" || name == "password-forgotten") {
+        const bool forgotten = name == "password-forgotten";
+        auto dialog = new SecretPrompt(authTitle(QStringLiteral("Пароль VPN")), QStringLiteral("Password:"), !forgotten,
+            forgotten ? SavedPassword::rejectedNote() : QString(), this);
+        dialog->show();
+        return dialog;
     }
-    if (name == "panel" && m_trayPanel) {
-        syncTrayPanel();
-        m_trayPanel->adjustSize();
-        return m_trayPanel;
+    if (name == "server-password") {
+        // A server with a remembered user name and password.
+        const QString server = ui->serverList->currentText();
+        OcSettings settings;
+        settings.setValue(QStringLiteral("server:") + server + QStringLiteral("/username"), QStringLiteral("a.ivanov"));
+        StoredServer::set_password_remembered(server, true);
+        store->present = true;
     }
-    if (name == "server") {
+    if (name == "server" || name == "server-password") {
         auto dialog = new ServerSettingsDialog(ui->serverList->currentText(), this);
         if (auto tabs = dialog->findChild<QTabWidget*>("serverSettingsTabs")) {
             bool ok = false;
@@ -639,8 +1243,55 @@ QWidget* MainWindow::previewView(const QString& name)
         return dialog;
     }
     if (name == "diagnostics") {
+        m_serviceStatus = previewStatus("blocked-unresolved", step);
         showDiagnostics();
         return m_diagnostics;
+    }
+    // The question before ON is asked only when no server is chosen.
+    if (name == "empty" || name == "confirm" || name == "panel-confirm") ui->serverList->clear();
+    if (name == "starting") {
+        // The application has started and the service has not answered yet.
+        m_previewStarting = true;
+        setSubtitle(unknownSubtitle());
+        setKillSwitchStatus(Lang::t("Contacting the system service…", "Подключение к системной службе…"), false);
+        updateStatusHeader();
+        fitWindowHeight();
+        return this;
+    }
+    m_serviceResponding = true;
+    m_serviceLatency = 3;
+    applyServiceStatus(previewStatus(name, step));
+    if (m_shownStatus == STATUS_CONNECTED)
+        statsChanged(QStringLiteral("22 MB"), QStringLiteral("184 MB"), dtls_cipher);
+    if (name == "details" || name == "blocked-details") ui->detailsToggle->setChecked(true);
+    // "error-killswitch" with a message: a Connect refused because of the block, both cards.
+    if (name == "error" || name == "panel-error" || (name == "error-killswitch" && !errorText.isEmpty())) {
+        const QString message = errorText.isEmpty() ? QStringLiteral("None of the 3 VPN gateway addresses answered.") : errorText;
+        showVpnError(vpnEventText({}, message, errorDetail));
+    }
+    if (name == "confirm" || name == "panel-confirm") {
+        QString reason;
+        killSwitchNeedsConfirmation(&reason);
+        askKillSwitchConfirmation(reason);
+    }
+    if (name == "unreachable" || name == "panel-unreachable") {
+        m_serviceLost = m_serviceLostLong = true;
+        m_serviceResponding = false;
+        updateServiceIndicator();
+        setSubtitle(unknownSubtitle());
+        setKillSwitchStatus(Lang::t("The state of the block is not known.", "Состояние блокировки неизвестно."), false);
+    }
+    // The picture shows the controls as they are in use, not greyed out.
+    ui->connectionButton->setEnabled(m_shownStatus != STATUS_DISCONNECTING
+        && !ui->serverList->currentText().trimmed().isEmpty());
+    ui->killSwitchCheckBox->setEnabled(!m_serviceLost);
+    ui->killSwitchOffButton->setEnabled(true);
+    updateStatusHeader();
+    fitWindowHeight();
+    if (name.startsWith("panel") && m_trayPanel) {
+        syncTrayPanel();
+        m_trayPanel->fitHeight();
+        return m_trayPanel;
     }
     return this;
 }
@@ -685,31 +1336,444 @@ void MainWindow::applicationActivated()
 #endif
 }
 
+MainWindow::Hero MainWindow::hero() const
+{
+    // Without the service nothing is known: neither "off" nor "blocked" may be
+    // claimed. That is so after the service is lost, and also from the start
+    // of the application until its first answer.
+    if (m_serviceLost || awaitingFirstStatus()) return Hero::Unknown;
+    switch (m_shownStatus) {
+    case STATUS_CONNECTED: return Hero::Connected;
+    case STATUS_CONNECTING: return Hero::Connecting;
+    case STATUS_DISCONNECTING: return Hero::Disconnecting;
+    default: break;
+    }
+    return blockedNow() ? Hero::Blocked : Hero::Off;
+}
+
+bool MainWindow::awaitingFirstStatus() const
+{
+    return m_previewStarting || (m_networkClient && m_serviceStatus.isEmpty());
+}
+
+// The block is in force (whether or not a tunnel goes through it).
+bool MainWindow::blockArmed() const
+{
+    return m_killSwitch ? m_killSwitch->isArmed() : m_confirmedArmed;
+}
+
+QString MainWindow::unknownSubtitle() const
+{
+    return m_serviceLost
+        ? Lang::t("The state of the VPN and of the block is not known.", "Состояние VPN и блокировки неизвестно.")
+        : Lang::t("The state of the VPN and of the block is not known yet.", "Состояние VPN и блокировки пока неизвестно.");
+}
+
+// What the line under the title says while nothing is connected or being connected.
+QString MainWindow::restingSubtitle() const
+{
+    using Lang::t;
+    const bool blocked = blockedNow();
+    if (m_recovering && m_reconnectTimer && m_reconnectTimer->isActive())
+        // The announcement of the retry stays until the retry happens.
+        return t("Connection lost. Reconnecting in %1 s…", "Соединение прервано. Повтор через %1 с…")
+            .arg(qMax(1, (m_reconnectTimer->remainingTime() + 999) / 1000));
+    if (blocked && m_firewallNotice == QLatin1String("no-gateway"))
+        return ui->serverList->currentText().trimmed().isEmpty()
+            ? t("No VPN server is chosen yet — the whole network is closed.",
+                "Сервер VPN ещё не выбран — закрыта вся сеть.")
+            : t("The way to the VPN is not open yet — the whole network is closed.",
+                "Путь к VPN ещё не открыт — закрыта вся сеть.");
+    if (blocked && m_firewallNotice == QLatin1String("gateway-unresolved"))
+        return t("VPN server address unknown — the VPN cannot be reached.",
+            "Адрес VPN-сервера неизвестен — VPN пока недоступен.");
+    if (blocked)
+        return t("The block is on. The network opens once the VPN is connected.",
+            "Включена блокировка. Сеть откроется после подключения к VPN.");
+    // An attempt that has just failed is named here; the card below says why.
+    if (!ui->vpnErrorLabel->text().isEmpty())
+        return t("The connection ended with an error.", "Подключение завершилось ошибкой.");
+    return ui->serverList->count() > 0 || !ui->serverList->currentText().trimmed().isEmpty()
+        ? t("Choose a server and press the button.", "Выберите сервер и нажмите кнопку.")
+        : t("Add a server or type its address to connect.", "Добавьте сервер или введите его адрес, чтобы подключиться.");
+}
+
+// In the panel a long server name gives way: the address and the clock after
+// it are what changes.
+QString MainWindow::panelSubtitle() const
+{
+    QString text = ui->vpnPhaseLabel->text();
+    const QString name = ui->serverList->currentText();
+    if (!m_trayPanel || name.isEmpty() || !text.startsWith(name)) return text;
+    // Whatever the rest of the line leaves of the room next to the small button.
+    const QFontMetrics metrics = m_trayPanel->subtitle->fontMetrics();
+    const int room = m_trayPanel->width() - 2 * 14 - m_trayPanel->action->sizeHint().width() - 10 - 4;
+    const QString rest = text.mid(name.size());
+    const QString shorter = metrics.elidedText(name, Qt::ElideMiddle, qMax(60, room - metrics.horizontalAdvance(rest)));
+    return shorter == name ? text : shorter + rest;
+}
+
+QString MainWindow::recoveryCommand()
+{
+#ifdef Q_OS_WIN
+    return QStringLiteral("\"%ProgramFiles%\\OpenConnect-GUI-KillSwitch\\openconnect-gui.exe\" --recover-killswitch");
+#else
+    return QStringLiteral("sudo /bin/sh \"/Library/Application Support/OpenConnect-GUI-KillSwitch/recover-killswitch.sh\"");
+#endif
+}
+
+// The line under the kill switch: an ordinary remark, or an error in the same
+// card an error of the VPN is shown in.
+void MainWindow::setKillSwitchStatus(const QString& text, bool problem)
+{
+    setLabelRole(ui->killSwitchStatusLabel, problem ? "error" : "muted");
+    auto frame = ui->killSwitchStatusFrame;
+    if (frame->property("problem").toBool() != problem) {
+        frame->setProperty("problem", problem);
+        frame->style()->unpolish(frame);
+        frame->style()->polish(frame);
+        frame->layout()->setContentsMargins(problem ? QMargins(12, 8, 12, 8) : QMargins());
+        ui->killSwitchLayout->setSpacing(problem ? 6 : 2);
+        fitWindowHeight();
+    }
+    if (text != ui->killSwitchStatusLabel->text()) {
+        ui->killSwitchStatusLabel->setText(text);
+        fitWindowHeight();
+    }
+    ui->killSwitchStatusLabel->setToolTip(problem ? QString() : text);
+}
+
+// The rows of the details that have something to say; with no connection, one
+// line saying so instead of eight empty captions.
+void MainWindow::updateDetails()
+{
+    const QColor mark = Appearance::secondaryText(m_darkStyle);
+    ui->detailsToggle->setIcon(Appearance::chevronIcon(mark, ui->detailsToggle->isChecked()));
+    const std::pair<QLabel*, QLabel*> rows[] = {{ui->ipV4LabelText, ui->ipV4Label}, {ui->ipV6LabelText, ui->ipV6Label},
+        {ui->dnsLabelText, ui->dnsLabel}, {ui->cipherCSTPLabelText, ui->cipherCSTPLabel},
+        {ui->cipherDTLSLabelText, ui->cipherDTLSLabel}, {ui->downloadLabelText, ui->downloadLabel},
+        {ui->uploadLaberText, ui->uploadLabel}, {ui->assignedLabelText, ui->assignedLabel}};
+    bool any = false, changed = false;
+    for (const auto& [caption, value] : rows) {
+        const bool shown = !value->text().isEmpty();
+        any |= shown;
+        if (caption->isHidden() == shown) { caption->setVisible(shown); value->setVisible(shown); changed = true; }
+    }
+    if (ui->detailsEmptyLabel->isHidden() == !any) { ui->detailsEmptyLabel->setVisible(!any); changed = true; }
+    if (changed && ui->detailsToggle->isChecked()) fitWindowHeight();
+}
+
+bool MainWindow::blockedNow() const
+{
+    if (m_killSwitch) return m_killSwitch->isArmed() && !m_killSwitch->hasTunnel();
+    return m_confirmedArmed && !m_serviceStatus.value("firewall").toObject().value("tunnel").toBool();
+}
+
+// Which of the four steps the reported phase belongs to; -1 when the phase is
+// not reported at all (then the steps are not shown).
+int MainWindow::connectingStep() const
+{
+    if (m_phase.isEmpty()) return -1;
+    if (m_phase == QLatin1String("preparing")) return 0;                                  // finding the gateway
+    if (m_phase == QLatin1String("login")) return 1;                                      // TLS to the gateway
+    if (m_phase == QLatin1String("credentials") || m_phase == QLatin1String("authenticating")) return 2;
+    if (m_phase == QLatin1String("tunnel") || m_phase == QLatin1String("connected")) return 3;
+    // "cancelling" and anything a newer service may add: stay where we were.
+    return qMax(0, ui->stepIndicator->current());
+}
+
+QString MainWindow::sessionClock() const
+{
+    if (!m_connectedAt) return {};
+    const qint64 seconds = qMax<qint64>(0, (QDateTime::currentMSecsSinceEpoch() - m_connectedAt) / 1000);
+    const QString tail = QStringLiteral("%1:%2").arg(seconds / 60 % 60, 2, 10, QLatin1Char('0'))
+        .arg(seconds % 60, 2, 10, QLatin1Char('0'));
+    return seconds >= 3600 ? QString::number(seconds / 3600) + QLatin1Char(':') + tail : tail;
+}
+
+// The line under the title. While connected the session clock is appended to it.
+void MainWindow::setSubtitle(const QString& text)
+{
+    m_subtitle = text;
+    QString shown = text;
+    if (m_shownStatus == STATUS_CONNECTED && !m_serviceLost)
+        if (const QString clock = sessionClock(); !clock.isEmpty())
+            shown += (shown.isEmpty() ? QString() : QStringLiteral(" · ")) + clock;
+    if (shown == ui->vpnPhaseLabel->text()) return;
+    ui->vpnPhaseLabel->setText(shown);
+    if (m_trayPanel && m_trayPanel->isVisible()) m_trayPanel->subtitle->setText(panelSubtitle());
+}
+
+// The button's text says what pressing it does; the round button shows a glyph,
+// so the same words are its tooltip and its name for a screen reader.
+void MainWindow::setActionText(const QString& text)
+{
+    ui->connectionButton->setText(text);
+    ui->connectionButton->setToolTip(text);
+    ui->connectionButton->setAccessibleName(text);
+}
+
+void MainWindow::showVpnError(const QString& text)
+{
+    const bool changed = text != ui->vpnErrorLabel->text();
+    ui->vpnErrorLabel->setText(text);
+    ui->vpnErrorLabel->setVisible(!text.isEmpty());
+    ui->errorCard->setVisible(!text.isEmpty());
+    if (!text.isEmpty() && changed) {
+        ui->connectionButton->flashError(); // one short flash; the message itself stays
+        if (m_trayPanel && m_trayPanel->isVisible()) m_trayPanel->action->flashError();
+    }
+    // The line under the title says that the attempt failed, and stops saying
+    // so when the message is gone.
+    if (changed && m_shownStatus == STATUS_DISCONNECTED && !m_serviceLost && !awaitingFirstStatus()
+        && (m_networkClient || qApp->property("previewMode").toBool()))
+        setSubtitle(restingSubtitle());
+    fitWindowHeight();
+    syncTrayPanel();
+}
+
+// The explanation under the route: what to do about it, in short lines. What
+// is wrong is already said by the line under the title.
+void MainWindow::updateNotice()
+{
+    using Lang::t;
+    QString text, command;
+    const Hero state = hero();
+    if (state == Hero::Unknown && m_serviceLostLong) {
+        text = t("The application gets no answer from its system service, so it does not know whether the VPN is "
+                 "connected or whether the block is on. A block that was turned on earlier may still be in force.\n"
+                 "The connection to the service normally returns by itself within seconds; if it does not, install the "
+                 "application again.\n",
+                 "Приложение не получает ответа от своей системной службы и поэтому не знает, подключён ли VPN и "
+                 "включена ли блокировка. Блокировка, включённая раньше, может действовать и сейчас.\n"
+                 "Обычно связь со службой возвращается сама за несколько секунд; если этого не происходит, "
+                 "установите приложение заново.\n");
+#ifdef Q_OS_WIN
+        text += t("To remove the block without the application, run in an administrator command prompt:",
+            "Снять блокировку без приложения — в командной строке от имени администратора:");
+#else
+        text += t("To remove the block without the application, run in Terminal:",
+            "Снять блокировку без приложения — командой в Терминале:");
+#endif
+        command = recoveryCommand();
+    } else if (state == Hero::Blocked && m_firewallNotice == QLatin1String("no-gateway")) {
+        // The service means "no gateway is let through", which is not the same
+        // as "no server is chosen in the list".
+        const QString wayOut = t("• or turn the block off if you need the internet without VPN.",
+            "• или снимите блокировку, если интернет нужен без VPN.");
+        const QString first = !ui->serverList->currentText().trimmed().isEmpty()
+            ? t("• press the round button to connect — the application will open the way to the chosen server;",
+                "• нажмите круглую кнопку подключения — приложение откроет путь к выбранному серверу;")
+            : ui->serverList->count() > 0
+            ? t("• choose a server in the list and connect to it — the application will open the way to that server only;",
+                "• выберите сервер в списке и подключитесь к нему — приложение откроет путь только к нему;")
+            : t("• add a server and connect to it — the application will open the way to that server only;",
+                "• добавьте сервер и подключитесь к нему — приложение откроет путь только к нему;");
+        text = t("What to do:", "Что сделать:") + QLatin1Char('\n') + first + QLatin1Char('\n') + wayOut;
+    } else if (state == Hero::Blocked && m_firewallNotice == QLatin1String("gateway-unresolved")) {
+        const QString server = m_gatewayHost.isEmpty() ? ui->serverList->currentText() : m_gatewayHost;
+        text = t("The address of the server %1 could not be found by its name.\n"
+                 "• check the network and DNS, then connect again;\n"
+                 "• or turn the block off.",
+                 "Не удалось узнать адрес сервера %1 по имени.\n"
+                 "• проверьте сеть и DNS и подключитесь ещё раз;\n"
+                 "• или снимите блокировку.").arg(server);
+    }
+    if (text == ui->noticeLabel->text() && command == ui->noticeCommandLabel->text()
+        && ui->noticeCard->isHidden() == text.isEmpty()) return;
+    ui->noticeLabel->setText(text);
+    ui->noticeCommandLabel->setText(command);
+    ui->noticeCommandLabel->setVisible(!command.isEmpty());
+    ui->noticeCopyButton->setVisible(!command.isEmpty());
+    ui->noticeCard->setVisible(!text.isEmpty());
+    fitWindowHeight();
+}
+
+// Everything that depends on the state: the button and its ring, the title,
+// the steps, the route, the way out of a block, the sidebar and the panel.
 void MainWindow::updateStatusHeader()
 {
-    using Appearance::Status;
-    bool blocked = false;
-    if (m_networkClient)
-        blocked = m_confirmedArmed && !m_serviceStatus.value("firewall").toObject().value("tunnel").toBool();
-    else if (m_killSwitch)
-        blocked = m_killSwitch->isArmed() && !m_killSwitch->hasTunnel();
-    Status badge = Status::Off;
-    QString title;
-    switch (m_shownStatus) {
-    case STATUS_CONNECTED:
-        badge = Status::On; title = Lang::t("Connected", "Подключено"); break;
-    case STATUS_CONNECTING:
-        badge = m_blinkDim ? Status::BusyDim : Status::Busy; title = Lang::t("Connecting…", "Подключение…"); break;
-    case STATUS_DISCONNECTING:
-        badge = m_blinkDim ? Status::BusyDim : Status::Busy; title = Lang::t("Disconnecting…", "Отключение…"); break;
-    default:
-        badge = blocked ? Status::Blocked : Status::Off;
-        title = blocked ? Lang::t("Internet is blocked", "Интернет заблокирован") : Lang::t("Not connected", "Не подключено");
+    using Lang::t;
+    const Hero state = hero();
+    QString title, vpnCaption = QStringLiteral("VPN");
+    PowerButton::State ring = PowerButton::State::Off;
+    RouteStrip::Mode route = RouteStrip::Mode::Direct;
+    switch (state) {
+    case Hero::Connected:
+        ring = PowerButton::State::Connected; route = RouteStrip::Mode::Protected;
+        title = t("Connected", "Подключено");
+        break;
+    case Hero::Connecting:
+        ring = PowerButton::State::Connecting; route = RouteStrip::Mode::Connecting;
+        title = t("Connecting…", "Подключение…");
+        break;
+    case Hero::Disconnecting:
+        ring = PowerButton::State::Disconnecting;
+        // The tunnel is still counted as up while it is being taken down; what
+        // decides the picture is whether the block will close the network.
+        route = blockArmed() ? RouteStrip::Mode::Blocked : RouteStrip::Mode::Direct;
+        title = t("Disconnecting…", "Отключение…");
+        break;
+    case Hero::Blocked:
+        ring = PowerButton::State::Blocked; route = RouteStrip::Mode::Blocked;
+        title = t("Network is blocked", "Сеть заблокирована");
+        break;
+    case Hero::Unknown:
+        ring = PowerButton::State::Unknown; route = RouteStrip::Mode::Unknown;
+        title = m_serviceLost ? t("No contact with the service", "Нет связи со службой")
+                              : t("Contacting the service…", "Связь со службой…");
+        break;
+    case Hero::Off:
+        title = t("Not connected", "Не подключено");
         break;
     }
-    ui->iconLabel->setPixmap(Appearance::statusPixmap(badge, 44));
+    if (state == Hero::Disconnecting) vpnCaption = t("VPN is disconnecting", "VPN отключается");
+    else if (route == RouteStrip::Mode::Direct) vpnCaption = t("VPN is off — unprotected", "VPN выключен — без защиты");
+    else if (route == RouteStrip::Mode::Blocked) vpnCaption = t("VPN is not connected", "VPN не подключён");
+    else if (route == RouteStrip::Mode::Unknown) vpnCaption = t("State unknown", "Состояние неизвестно");
+    ui->connectionButton->setState(ring);
     ui->statusTitleLabel->setText(title);
-    if (m_trayPanel) m_trayPanel->badge->setPixmap(Appearance::statusPixmap(badge, 32));
+
+    // The steps are shown only when the service reports them.
+    const int step = state == Hero::Connecting ? connectingStep() : -1;
+    if (step >= 0) ui->stepIndicator->setCurrent(step);
+    if (ui->stepIndicator->isHidden() != (step < 0)) {
+        ui->stepIndicator->setVisible(step >= 0);
+        fitWindowHeight();
+    }
+
+#ifdef Q_OS_WIN
+    const QString local = t("This PC", "Этот компьютер");
+#else
+    const QString local = t("This Mac", "Этот Mac");
+#endif
+    auto strip = ui->routeStrip;
+    strip->setMode(route);
+    strip->setLabels(local, vpnCaption, t("Internet", "Интернет"));
+    if (route == RouteStrip::Mode::Connecting) strip->setProgress(step < 0 ? 0.5 : (step + 1) / 4.0);
+    {
+        using Zone = RouteStrip::Zone;
+        const QString direct = t("Traffic goes straight to the internet; nothing protects it.",
+            "Трафик идёт в интернет напрямую, его ничто не защищает.");
+        const QString closed = t("The block has closed the network: nothing leaves this computer except the way to the VPN server.",
+            "Блокировка закрыла сеть: с этого компьютера не уходит ничего, кроме пути к VPN-серверу.");
+        const QString through = t("All traffic of this computer goes into the encrypted VPN tunnel.",
+            "Весь трафик этого компьютера уходит в зашифрованный VPN-туннель.");
+        const QString working = t("The connection to the VPN server is being made, step by step.",
+            "Идёт подключение к VPN-серверу, шаг за шагом.");
+        const QString unknown = t("The service does not answer, so the route is not known.",
+            "Служба не отвечает, поэтому маршрут неизвестен.");
+        QString first, vpn, second, internet;
+        switch (route) {
+        case RouteStrip::Mode::Direct:
+            first = second = direct;
+            vpn = t("The VPN is not in use.", "VPN сейчас не используется.");
+            internet = t("The internet is reached directly, without VPN.", "Интернет доступен напрямую, без VPN.");
+            break;
+        case RouteStrip::Mode::Protected:
+            first = through;
+            vpn = t("The VPN server: traffic comes out to the internet from here.",
+                "VPN-сервер: отсюда трафик выходит в интернет.");
+            second = t("From the VPN server the traffic goes on to the internet.",
+                "От VPN-сервера трафик идёт дальше в интернет.");
+            internet = t("The internet sees the address of the VPN server, not yours.",
+                "Интернет видит адрес VPN-сервера, а не ваш.");
+            break;
+        case RouteStrip::Mode::Connecting:
+            first = working;
+            vpn = t("The VPN server the connection is being made to.", "VPN-сервер, к которому идёт подключение.");
+            second = internet = t("The internet will be reached through the VPN once it is connected.",
+                "Интернет станет доступен через VPN, когда подключение завершится.");
+            break;
+        case RouteStrip::Mode::Blocked:
+            first = second = closed;
+            vpn = t("The VPN is not connected; connect to open the network.",
+                "VPN не подключён; подключитесь, чтобы сеть открылась.");
+            internet = t("The internet is not reachable until the VPN is connected or the block is turned off.",
+                "Интернет недоступен, пока не подключён VPN или не снята блокировка.");
+            break;
+        case RouteStrip::Mode::Unknown:
+            first = vpn = second = internet = unknown;
+            break;
+        }
+        strip->setHelp(Zone::LocalNode, t("This computer.", "Этот компьютер.") + QLatin1Char(' ') + first);
+        strip->setHelp(Zone::FirstSegment, first);
+        strip->setHelp(Zone::VpnNode, vpn);
+        strip->setHelp(Zone::SecondSegment, second);
+        strip->setHelp(Zone::InternetNode, internet);
+        strip->setAccessibleName(t("Route of the traffic", "Маршрут трафика"));
+        strip->setAccessibleDescription(first);
+    }
+
+    // The way out is on screen for as long as the block is on and no VPN is
+    // connected — also while a connection is being made or taken down, when
+    // nothing passes either — and whenever the switch could not do its job.
+    // Without the service the button could do nothing.
+    const bool offButton = state != Hero::Unknown
+        && ((blockArmed() && m_shownStatus != STATUS_CONNECTED) || m_firewallErrorLive);
+    if (ui->killSwitchOffButton->isHidden() == offButton) {
+        ui->killSwitchOffButton->setVisible(offButton);
+        fitWindowHeight();
+    }
+    updateNotice();
+
+    // A typed address stands in for the list until the first server is saved.
+    const bool quick = ui->serverList->count() == 0 && (state == Hero::Off || state == Hero::Blocked);
+    if (ui->quickAddressEdit->isHidden() == quick) {
+        ui->quickAddressEdit->setVisible(quick);
+        fitWindowHeight();
+    }
+
+    auto list = ui->serverListView;
+    const int row = ui->serverList->currentIndex();
+    list->setActive(row, m_shownStatus == STATUS_CONNECTED ? ServerListView::Dot::Connected
+        : m_shownStatus == STATUS_CONNECTING ? ServerListView::Dot::Connecting : ServerListView::Dot::Idle);
+    list->setLocked(!ui->serverList->isEnabled());
+    list->setProtectedHost(m_confirmedArmed && m_gatewayPinned != 0 ? m_gatewayHost : QString());
+    // What a row shows with a dot and a lock is also said in words, for a screen reader.
+    for (int item = 0; item < ui->serverList->count(); ++item) {
+        QStringList said;
+        if (item == row && m_shownStatus == STATUS_CONNECTED) said << t("connected", "подключён");
+        else if (item == row && m_shownStatus == STATUS_CONNECTING) said << t("connecting", "подключается");
+        if (list->isProtected(list->model()->index(item, list->modelColumn())))
+            said << t("the block lets traffic through to this server only", "блокировка пропускает трафик только к этому серверу");
+        const QString description = said.join(QStringLiteral(", "));
+        if (ui->serverList->itemData(item, Qt::AccessibleDescriptionRole).toString() != description) {
+            // Quietly: the selector would answer a change of its current item
+            // by putting the item's name over an address being typed.
+            QSignalBlocker quiet(ui->serverList->model());
+            ui->serverList->setItemData(item, description, Qt::AccessibleDescriptionRole);
+        }
+    }
+
+    // Quitting does not open the network; the Quit command says so itself.
+    const bool armed = blockArmed();
+    ui->actionQuit->setText(armed ? t("&Quit — the block stays on", "&Выйти — блокировка останется")
+                                  : t("&Quit", "&Выйти"));
+    // The icon next to the clock is all that is on screen most of the time:
+    // its tooltip tells a blocked network and a silent service from "not connected".
+    if (m_trayIcon && m_shownStatus == STATUS_DISCONNECTED)
+        m_trayIcon->setToolTip(state == Hero::Blocked ? t("Network is blocked — VPN is not connected", "Сеть заблокирована — VPN не подключён")
+            : state == Hero::Unknown ? title : t("Not connected", "Не подключено"));
+    // ...and the icon itself carries a lock for as long as nothing passes.
+    if (m_trayIcon) {
+        const int kind = m_shownStatus == STATUS_CONNECTED ? 1
+            : state != Hero::Unknown && blockArmed() ? 2 : 0;
+        if (kind != m_trayIconKind) {
+            m_trayIconKind = kind;
+            QFileSelector selector;
+            // One picture per state. macOS gets template pictures, which the
+            // menu bar colours itself; Windows gets them in colour.
+            QIcon icon(QPixmap(selector.select(kind == 1 ? QStringLiteral(":/images/network-connected.png")
+                : kind == 2 ? QStringLiteral(":/images/network-blocked.png")
+                            : QStringLiteral(":/images/network-disconnected.png"))));
+#ifdef Q_OS_MACOS
+            icon.setIsMask(true);
+#endif
+            m_trayIcon->setIcon(icon);
+        }
+    }
+    updateMotion();
     syncTrayPanel();
 }
 
@@ -718,21 +1782,34 @@ void MainWindow::syncTrayPanel()
 {
     if (!m_trayPanel) return;
     auto panel = m_trayPanel;
-    const auto before = panel->sizeHint();
     panel->title->setText(ui->statusTitleLabel->text());
-    panel->subtitle->setText(ui->vpnPhaseLabel->text());
+    panel->subtitle->setText(panelSubtitle());
     panel->subtitle->setVisible(!ui->vpnPhaseLabel->text().isEmpty());
     {
         QSignalBlocker blocker(panel->servers);
         panel->servers->setCurrentIndex(ui->serverList->currentIndex());
     }
+    // Under a running session the server cannot be changed; its name is in
+    // the line under the title, so the selector steps aside.
     panel->servers->setEnabled(ui->serverList->isEnabled());
-    panel->servers->setVisible(ui->serverList->count() > 0);
+    panel->servers->setVisible(ui->serverList->count() > 0 && ui->serverList->isEnabled());
+    panel->action->setState(ui->connectionButton->state());
     panel->action->setText(ui->connectionButton->text());
+    panel->action->setToolTip(ui->connectionButton->text());
+    panel->action->setAccessibleName(ui->connectionButton->text());
     panel->action->setEnabled(ui->connectionButton->isEnabled());
-    const bool hasError = !ui->vpnErrorLabel->isHidden() && !ui->vpnErrorLabel->text().isEmpty();
-    panel->error->setText(ui->vpnErrorLabel->text());
-    panel->error->setVisible(hasError);
+    // One card for whatever went wrong: the VPN, the kill switch, or both.
+    const bool switchProblem = ui->killSwitchStatusLabel->property("role").toString() == QLatin1String("error");
+    QStringList problems;
+    if (!ui->vpnErrorLabel->isHidden() && !ui->vpnErrorLabel->text().isEmpty()) problems << ui->vpnErrorLabel->text();
+    if (switchProblem && !problems.contains(ui->killSwitchStatusLabel->text())) {
+        // The card has four lines. After a Connect the block stopped, they go
+        // to the state of the block (is the network open, and why), which is
+        // also the reason; the sentence about the attempt follows.
+        if (isAttemptText(problems.value(0))) problems.prepend(ui->killSwitchStatusLabel->text());
+        else problems << ui->killSwitchStatusLabel->text();
+    }
+    panel->setError(problems.join(QLatin1Char('\n')));
     {
         QSignalBlocker blocker(panel->killSwitch);
         panel->killSwitch->setChecked(ui->killSwitchCheckBox->isChecked());
@@ -740,11 +1817,17 @@ void MainWindow::syncTrayPanel()
     panel->killSwitch->setEnabled(ui->killSwitchCheckBox->isEnabled());
     panel->killSwitch->setVisible(!ui->killSwitchCheckBox->isHidden());
     panel->killSwitchLabel->setVisible(!ui->killSwitchCheckBox->isHidden());
-    QString details = ui->killSwitchStatusLabel->text();
+    QString details = switchProblem ? QString() : ui->killSwitchStatusLabel->text();
     if (m_shownStatus == STATUS_CONNECTED && !ui->downloadLabel->text().isEmpty())
         details = QStringLiteral("↓ %1 · ↑ %2").arg(ui->downloadLabel->text(), ui->uploadLabel->text());
     panel->details->setText(details);
-    if (panel->isVisible() && panel->sizeHint() != before) panel->adjustSize();
+    panel->details->setVisible(!details.isEmpty());
+    panel->blockOff->setVisible(!ui->killSwitchOffButton->isHidden());
+    panel->blockOff->setEnabled(ui->killSwitchOffButton->isEnabled());
+    panel->confirm->setVisible(m_confirmPending);
+    panel->confirmText->setText(ui->confirmLabel->text());
+    panel->quitNote->setVisible(blockArmed() && !m_serviceLost);
+    if (panel->isVisible()) panel->fitHeight();
 }
 
 void MainWindow::toggleTrayPanel()
@@ -782,13 +1865,30 @@ void MainWindow::retranslateUi()
         action->setStatusTip({});
     }
 
-    ui->serverList->setToolTip(t("A saved server, or type an address to add a new one",
-        "Сохранённый сервер — или введите адрес, чтобы добавить новый"));
-    ui->serverList->lineEdit()->setPlaceholderText(t("Server address, for example vpn.example.com",
+    ui->serversCaptionLabel->setText(t("SERVERS", "СЕРВЕРЫ"));
+    ui->serverListView->setAccessibleName(t("Servers", "Серверы"));
+    ui->serverListView->setAccessibleDescription(t(
+        "Saved VPN servers. Return connects to the chosen one; Control+Return or the menu key opens its actions.",
+        "Сохранённые VPN-серверы. Return подключает к выбранному, Control+Return или клавиша меню открывает действия."));
+    ui->serverListView->setTips(t("Double click to connect.", "Двойной щелчок — подключиться."),
+        t("The block lets traffic through to this server only.", "Блокировка пропускает трафик только к этому серверу."),
+        t("Connect, set up or remove this server", "Подключить, настроить или удалить этот сервер"));
+    ui->serversEmptyLabel->setText(t("No servers yet. Add the first one, or type its address on the right.",
+        "Серверов пока нет. Добавьте первый или введите его адрес справа."));
+    ui->addServerButton->setText(t("Add server", "Добавить сервер"));
+    ui->addServerButton->setToolTip(t("Add a VPN server to the list", "Добавить VPN-сервер в список"));
+    ui->addServerButton->setAccessibleName(ui->addServerButton->text());
+    ui->quickAddressEdit->setPlaceholderText(t("Server address, for example vpn.example.com",
         "Адрес сервера, например vpn.example.com"));
-    ui->serverListControl->setText(QStringLiteral("⋯"));
-    ui->serverListControl->setToolTip(t("Add, set up or remove a server", "Добавить, настроить или удалить сервер"));
-    ui->serverListControl->setAccessibleName(ui->serverListControl->toolTip());
+    ui->quickAddressEdit->setAccessibleName(t("Server address", "Адрес сервера"));
+    ui->serverList->lineEdit()->setPlaceholderText(ui->quickAddressEdit->placeholderText());
+    ui->stepIndicator->setSteps({t("Gateway", "Шлюз"), t("Secure channel", "Защищённый канал"),
+        t("Sign-in", "Вход"), t("Tunnel", "Туннель")});
+    ui->stepIndicator->setToolTip(t(
+        "The steps of a connection: reaching the VPN server, the encrypted channel to it, signing in, and the tunnel.",
+        "Шаги подключения: связь с VPN-сервером, защищённый канал до него, вход и создание туннеля."));
+    ui->killSwitchConfirmButton->setText(t("Turn on", "Включить"));
+    ui->killSwitchCancelButton->setText(t("Cancel", "Отмена"));
     ui->killSwitchTitleLabel->setText(t("Block the internet without VPN", "Блокировать интернет без VPN"));
     const auto killSwitchHelp = t(
         "On: the network works only through the chosen VPN, and stays blocked if the VPN drops. Off: ordinary network access.",
@@ -797,10 +1897,11 @@ void MainWindow::retranslateUi()
     ui->killSwitchCheckBox->setAccessibleName(ui->killSwitchTitleLabel->text());
     ui->killSwitchCheckBox->setToolTip(killSwitchHelp);
     ui->killSwitchTitleLabel->setToolTip(killSwitchHelp);
-    ui->killSwitchOffButton->setText(t("Remove the block", "Снять блокировку"));
+    ui->killSwitchOffButton->setText(t("Turn the block off", "Снять блокировку"));
     ui->killSwitchOffButton->setToolTip(t(
         "Turns the block off even after a failed attempt to turn it on or restore it. Rules of other programs are not touched.",
         "Выключает блокировку даже после неудачного включения или восстановления. Правила других программ не затрагиваются."));
+    ui->settingsButton->setText(t("Settings", "Настройки"));
     ui->settingsButton->setToolTip(t("Application settings", "Настройки приложения"));
     ui->settingsButton->setAccessibleName(ui->settingsButton->toolTip());
     ui->assignedLabelText->setText(t("From the server", "От сервера"));
@@ -808,6 +1909,9 @@ void MainWindow::retranslateUi()
         "What the server assigned to this connection. A setting left on \"auto\" takes its value from here.",
         "Что сервер назначил этому соединению. Настройка, оставленная в положении «авто», берёт значение отсюда."));
     ui->detailsToggle->setText(t("Connection details", "Сведения о соединении"));
+    ui->detailsEmptyLabel->setText(t("No active connection.", "Нет активного соединения."));
+    ui->noticeCopyButton->setText(t("Copy the command", "Скопировать команду"));
+    ui->noticeCommandLabel->setAccessibleName(t("Command that removes the block", "Команда, которая снимает блокировку"));
     ui->ipV4LabelText->setText(QStringLiteral("IPv4"));
     ui->ipV6LabelText->setText(QStringLiteral("IPv6"));
     ui->dnsLabelText->setText(QStringLiteral("DNS"));
@@ -825,19 +1929,27 @@ void MainWindow::retranslateUi()
             m_trayPanel->killSwitch->setToolTip(killSwitchHelp);
             m_trayPanel->openWindow->setText(t("Open the window", "Открыть окно"));
             m_trayPanel->quit->setText(t("Quit", "Выйти"));
+            m_trayPanel->blockOff->setText(ui->killSwitchOffButton->text());
+            m_trayPanel->blockOff->setToolTip(ui->killSwitchOffButton->toolTip());
+            m_trayPanel->confirmOn->setText(ui->killSwitchConfirmButton->text());
+            m_trayPanel->confirmCancel->setText(ui->killSwitchCancelButton->text());
+            m_trayPanel->quitNote->setText(t("The block stays on after you quit.",
+                "После выхода блокировка останется включённой."));
         }
     }
     // Captions that depend on the state.
     if (m_shownStatus == STATUS_DISCONNECTED)
-        ui->connectionButton->setText(t("Connect", "Подключиться"));
+        setActionText(t("Connect", "Подключиться"));
     else if (m_shownStatus == STATUS_CONNECTED)
-        ui->connectionButton->setText(t("Disconnect", "Отключиться"));
+        setActionText(t("Disconnect", "Отключиться"));
     else if (m_shownStatus == STATUS_CONNECTING)
-        ui->connectionButton->setText(t("Cancel", "Отменить"));
-    if (m_networkClient && !m_serviceStatus.isEmpty()) applyServiceStatus(m_serviceStatus);
+        setActionText(t("Cancel", "Отменить"));
+    closeKillSwitchConfirmation();
+    if (m_serviceLost || awaitingFirstStatus()) setSubtitle(unknownSubtitle());
+    else if (!m_serviceStatus.isEmpty() && !m_killSwitch) applyServiceStatus(m_serviceStatus);
     else if (qApp->property("previewMode").toBool()) {
         ui->killSwitchStatusLabel->setText(t("Preview — the network is not changed.", "Просмотр интерфейса — сеть не изменяется."));
-        ui->vpnPhaseLabel->setText(t("Choose a server and connect.", "Выберите сервер и подключитесь."));
+        setSubtitle(t("Choose a server and press the button.", "Выберите сервер и нажмите кнопку."));
     }
     updateServiceIndicator();
     updateStatusHeader();
@@ -862,7 +1974,13 @@ static void term_thread(MainWindow* m, SOCKET* fd)
 
 MainWindow::~MainWindow()
 {
+    // The widgets are destroyed after this body has run; nothing they report
+    // on their way out may reach a window that is already half gone.
+    ui->serverList->model()->disconnect(this);
+    ui->serverListView->selectionModel()->disconnect(this);
+    if (m_trayPanel) m_trayPanel->disconnect(this);
     cancelDialogsQuietly();
+    endSignIn();
     int counter = 10;
     if (this->timer->isActive()) {
         timer->stop();
@@ -885,7 +2003,6 @@ MainWindow::~MainWindow()
 
     delete ui;
     delete timer;
-    delete blink_timer;
     delete manager;
     delete m_trayPanel;
     delete m_killSwitch; // Deliberately does NOT disable protection.
@@ -895,9 +2012,18 @@ void MainWindow::initializeNetworkClient(NetworkClient* client)
 {
     m_networkClient = client ? client : new NetworkClient(this);
     m_networkClient->setParent(this);
-    ui->killSwitchStatusLabel->setText(Lang::t("Contacting the system service…", "Подключение к системной службе…"));
+    setKillSwitchStatus(Lang::t("Contacting the system service…", "Подключение к системной службе…"), false);
+    setSubtitle(unknownSubtitle());
     connect(ui->killSwitchCheckBox, &QCheckBox::toggled, this, &MainWindow::toggleKillSwitch);
-    connect(m_networkClient, &NetworkClient::statusChanged, this, &MainWindow::applyServiceStatus);
+    connect(m_networkClient, &NetworkClient::statusChanged, this, [this](const QJsonObject& status) {
+        // An answer: whatever was unknown is known again. What a click during
+        // the silence was told ("the service is not available") is over too.
+        if (m_serviceLost) m_requestError.clear();
+        m_serviceLost = m_serviceLostLong = false;
+        m_serviceLostTimer->stop();
+        ui->killSwitchCheckBox->setEnabled(true);
+        applyServiceStatus(status);
+    });
     connect(m_networkClient, &NetworkClient::healthChanged, this, [this](bool responding, qint64 latency) {
         m_serviceResponding = responding; m_serviceLatency = latency;
         updateServiceIndicator();
@@ -905,54 +2031,74 @@ void MainWindow::initializeNetworkClient(NetworkClient* client)
     connect(m_networkClient, &NetworkClient::unavailable, this, [this](const QString& error) {
         m_connectRequestPending = false;
         m_serviceResponding = false; updateServiceIndicator();
-        ui->killSwitchStatusLabel->setText(error);
+        // Said in so many words: without the service neither "off" nor
+        // "blocked" is known, and a block set earlier may still be in force.
+        if (!m_serviceLost) {
+            m_serviceLost = true;
+            m_serviceLostTimer->start();
+            Logger::instance().addMessage(error);
+        }
+        closeKillSwitchConfirmation();
+        setKillSwitchStatus(serviceErrorText(error) + QLatin1Char(' ') + (m_confirmedArmed
+            ? Lang::t("The block was on when the service last answered and is most likely still on.",
+                "Когда служба отвечала в последний раз, блокировка была включена — скорее всего, она действует и сейчас.")
+            : Lang::t("A block that was turned on earlier may still be in force.",
+                "Блокировка, включённая раньше, может действовать и сейчас.")), false);
         // Keep the last confirmed indicator. Losing IPC never means OFF.
         {
             QSignalBlocker blocker(ui->killSwitchCheckBox);
             ui->killSwitchCheckBox->setChecked(m_confirmedArmed);
         }
+        // The switch works through the service: without it a click could only
+        // fail, and its failure would be read as the state of the block.
+        ui->killSwitchCheckBox->setEnabled(false);
         // The tunnel lives in the service. Without the service nothing
         // confirms a connection, and a pending question cannot be answered.
         cancelDialogsQuietly();
+        endSignIn();
         if (m_remoteVpnState != STATUS_DISCONNECTED && m_remoteVpnState != -1) {
             m_remoteVpnState = STATUS_DISCONNECTED;
             // Losing the service is not the VPN dropping: it may still be up there.
             m_wasConnected = false; m_recovering = false; m_reconnectTimer->stop();
             changeStatus(STATUS_DISCONNECTED);
         }
-        ui->vpnPhaseLabel->setText(Lang::t("State unknown — the service is not available",
-            "Состояние неизвестно — служба недоступна"));
+        setSubtitle(unknownSubtitle());
         updateStatusHeader();
     });
     connect(m_networkClient, &NetworkClient::notification, this, [this](const QJsonObject& event) {
         const auto kind = event.value("event").toString();
         if (kind == "error") {
-            connectionError(event.value("message").toString());
+            // Since 1.3.3 a message may carry a code, which decides the text,
+            // and a detail: what the last attempt under the block really said.
+            const auto message = event.value("message").toString();
+            const auto detail = event.value("detail").toString();
+            const auto text = vpnEventText(event.value("code").toString(), message, detail);
+            // The log keeps what the service sent, word for word.
+            if (text != message) Logger::instance().addMessage(message);
+            if (!detail.isEmpty() && detail != message) Logger::instance().addMessage(detail);
+            // The server refused the sign-in after the remembered password was
+            // sent and every question was answered: that password is not the one.
+            if (m_signIn.active && m_signIn.storedSent && !m_signIn.storedForgotten && m_authOpen == 0
+                && m_signIn.reading.isEmpty() && signInWasRefused(event.value("code").toString(), message)) {
+                forgetStoredPassword();
+                m_passwordNote = m_signIn.note;
+                m_signIn.note.clear();
+            }
+            connectionError(text);
+        } else if (kind == "attempt") {
+            // The session moved on to the next address of the gateway.
+            if (m_serviceStatus.isEmpty()) return;
+            auto status = m_serviceStatus;
+            auto vpn = status.value("vpn").toObject();
+            vpn.insert("attempt", event.value("index").toInt());
+            vpn.insert("attempts", event.value("total").toInt());
+            status.insert("vpn", vpn);
+            applyServiceStatus(status);
         } else if (kind == "stats") {
             statsChanged(normalize_byte_size(event.value("tx").toString().toULongLong()),
                 normalize_byte_size(event.value("rx").toString().toULongLong()), event.value("dtls").toString());
         } else if (kind == "auth") {
-            auto dialog = new QInputDialog(this);
-            dialog->setWindowTitle(event.value("title").toString());
-            dialog->setWindowModality(Qt::NonModal);
-            const auto label = event.value("label").toString();
-            const auto message = event.value("message").toString();
-            dialog->setLabelText((message.isEmpty() ? label : message + "\n\n" + label).toHtmlEscaped());
-            QStringList choices;
-            for (const auto& choice : event.value("choices").toArray()) choices << choice.toString();
-            if (!choices.isEmpty()) {
-                dialog->setComboBoxItems(choices); dialog->setComboBoxEditable(false);
-            } else dialog->setTextEchoMode(event.value("secret").toBool() ? QLineEdit::Password : QLineEdit::Normal);
-            connect(this, &MainWindow::cancelAuthDialogs, dialog, &QDialog::reject);
-            connect(dialog, &QDialog::finished, this, [this, dialog, event](int result) {
-                // Closing the sign-in window is the user's "no": do not ask again by ourselves.
-                if (result != QDialog::Accepted && !m_dialogsCancelledByCode) m_userDisconnect = true;
-                m_networkClient->request("auth", {{"challenge", event.value("challenge")},
-                    {"accepted", result == QDialog::Accepted},
-                    {"answer", result == QDialog::Accepted ? dialog->textValue() : QString()}});
-                dialog->setTextValue({}); dialog->deleteLater();
-            });
-            dialog->show();
+            handleAuthEvent(event);
         } else if (kind == "progress") {
             Logger::instance().addMessage(event.value("message").toString());
         }
@@ -962,6 +2108,7 @@ void MainWindow::initializeNetworkClient(NetworkClient* client)
 
 void MainWindow::applyServiceStatus(const QJsonObject& status)
 {
+    using Lang::t;
     m_serviceStatus = status; updateServiceIndicator();
     const auto firewall = status.value("firewall").toObject();
     m_confirmedArmed = firewall.value("armed").toBool();
@@ -970,52 +2117,107 @@ void MainWindow::applyServiceStatus(const QJsonObject& status)
         QSignalBlocker blocker(ui->killSwitchCheckBox);
         ui->killSwitchCheckBox->setChecked(busy ? firewall.value("requested").toBool() : m_confirmedArmed);
     }
-    QString text;
-    if (busy) text = firewall.value("requested").toBool() ? Lang::t("Turning the block on…", "Включение блокировки…")
-        : Lang::t("Turning the block off…", "Выключение блокировки…");
-    else if (!firewall.value("error").toString().isEmpty()) {
-        text = !m_confirmedArmed && firewall.value("verified").toBool()
-            ? (firewall.value("errorAction").toString() == "disable"
-                ? Lang::t("The block is off; its state could not be saved: %1", "Блокировка снята; ошибка сохранения состояния: %1")
-                : Lang::t("The block is off. It could not be turned on: %1", "Блокировка выключена. Не удалось включить: %1"))
-                .arg(serviceErrorText(firewall.value("error").toString()))
-            : Lang::t("The state of protection is not confirmed: %1", "Состояние защиты не подтверждено: %1")
-                .arg(serviceErrorText(firewall.value("error").toString()));
-    }
-    else if (!firewall.value("verified").toBool())
-        text = Lang::t("Waiting for the system protection check…", "Ожидание проверки системной защиты…");
-    else if (!m_confirmedArmed)
-        text = Lang::t("Off — the internet works without VPN too.", "Выключено — интернет работает и без VPN.");
-    else text = firewall.value("tunnel").toBool()
-        ? Lang::t("On — the network is reachable only through this VPN.", "Включено — сеть доступна только через этот VPN.")
-        : Lang::t("The internet is blocked. Connect to VPN or turn the block off.",
-            "Интернет заблокирован. Подключите VPN или выключите блокировку.");
-    ui->killSwitchStatusLabel->setText(text);
-    ui->killSwitchStatusLabel->setToolTip(text);
-    // The explicit OFF button is a way out when the switch could not do its job.
-    // (Not while the state is merely being checked, or it would flash at every start.)
-    ui->killSwitchOffButton->setVisible(!busy && !firewall.value("error").toString().isEmpty());
+    if (m_confirmedArmed || busy) closeKillSwitchConfirmation();
     const auto vpn = status.value("vpn").toObject();
     const auto state = vpn.value("state").toString();
+    if (state == "connected" && m_remoteVpnState != STATUS_CONNECTED) {
+        // A successful connection answers whatever the last firewall command left on screen.
+        m_commandError = {};
+        m_requestError.clear();
+    }
+    // Fields a service older than 1.3.3 does not send: absent means "as before".
+    m_gatewayHost = firewall.value("gatewayHost").toString();
+    m_gatewayPinned = firewall.contains("gatewayPinned") ? firewall.value("gatewayPinned").toInt() : -1;
+    if (const auto notice = firewall.value("notice").toString(); notice != m_firewallNotice) {
+        m_firewallNotice = notice;
+        // The detail is for whoever reads the log, not for the main window.
+        if (!notice.isEmpty())
+            Logger::instance().addMessage(QStringLiteral("Kill switch notice: %1. %2")
+                .arg(notice, firewall.value("noticeDetail").toString()));
+    }
+
+    QString error = firewall.value("error").toString();
+    QString code = firewall.value("errorCode").toString(), action = firewall.value("errorAction").toString();
+    // "Turn the block off" is offered for an error only when there may be
+    // something to turn off: not after a refused ON that left the network
+    // verifiably open.
+    m_firewallErrorLive = !busy && !error.isEmpty()
+        && (m_confirmedArmed || !firewall.value("verified").toBool() || action == QLatin1String("disable"));
+    // Since 1.3.3 the service itself keeps an error of the user's own command
+    // in its status until the next command or a successful connection, and
+    // takes back the ones that have healed: the window shows what it reports.
+    // An older service dropped every error after its next check, so for it
+    // the window remembers the error of a command.
+    const bool serviceKeepsErrors = firewall.contains("errorCode");
+    if (serviceKeepsErrors) {
+        m_commandError = {};
+    } else if (!error.isEmpty() && !action.isEmpty()) {
+        m_commandError = {error, code, action, m_confirmedArmed};
+    } else if (error.isEmpty() && !busy && !m_commandError.text.isEmpty()) {
+        if (m_commandError.armed == m_confirmedArmed) {
+            error = m_commandError.text; code = m_commandError.code; action = m_commandError.action;
+        } else {
+            m_commandError = {}; // the block has changed since: the message no longer describes it
+        }
+    }
+    QString text;
+    bool problem = false;
+    if (busy) text = firewall.value("requested").toBool() ? t("Turning the block on…", "Включение блокировки…")
+        : t("Turning the block off…", "Выключение блокировки…");
+    else if (!m_requestError.isEmpty()) {
+        problem = true;
+        text = serviceErrorText(m_requestError);
+    } else if (!error.isEmpty()) {
+        problem = true;
+        if (code.isEmpty()) code = codeOfMessage(error);
+        if (const auto coded = codeText(code, error); !coded.isEmpty()) text = coded;
+        else text = !m_confirmedArmed && firewall.value("verified").toBool()
+            ? (action == "disable"
+                ? t("The block is off; its state could not be saved: %1", "Блокировка снята; ошибка сохранения состояния: %1")
+                : t("The block is off. It could not be turned on: %1", "Блокировка выключена. Не удалось включить: %1"))
+                .arg(serviceErrorText(error))
+            : t("The state of protection is not confirmed: %1", "Состояние защиты не подтверждено: %1")
+                .arg(serviceErrorText(error));
+    }
+    else if (!firewall.value("verified").toBool())
+        text = t("Waiting for the system protection check…", "Ожидание проверки системной защиты…");
+    else if (!m_confirmedArmed)
+        text = t("Off — the internet works without VPN too.", "Выключено — интернет работает и без VPN.");
+    else text = firewall.value("tunnel").toBool()
+        ? t("On — network only through the VPN.", "Включено — сеть работает только через VPN.")
+        : t("On — no network without the VPN.", "Включено — без VPN сеть закрыта.");
+    setKillSwitchStatus(text, problem);
+
     const auto phase = vpn.value("phase").toString();
+    m_phase = state == "connecting" ? phase : QString();
+    m_attempt = vpn.value("attempt").toInt();
+    m_attempts = vpn.value("attempts").toInt();
+    if (state == "connected") {
+        // The last phase began when the tunnel was being set up, which makes
+        // its age the age of the session — also after the window is reopened.
+        if (!m_connectedAt)
+            m_connectedAt = QDateTime::currentMSecsSinceEpoch() - vpn.value("phaseElapsedMs").toString().toLongLong();
+    } else {
+        m_connectedAt = 0;
+    }
     QString phaseText;
     if (state == "connected") {
         phaseText = ui->serverList->currentText();
         if (!vpn.value("ip").toString().isEmpty()) phaseText += QStringLiteral(" · ") + vpn.value("ip").toString();
     } else if (state == "disconnected") {
-        phaseText = m_confirmedArmed
-            ? Lang::t("The network opens once the VPN is connected.", "Сеть откроется после подключения к VPN.")
-            : Lang::t("Choose a server and connect.", "Выберите сервер и подключитесь.");
+        phaseText = restingSubtitle();
     } else {
-        phaseText = state == "disconnecting" ? Lang::t("Closing the connection", "Закрытие соединения")
-            : phase == "credentials" ? Lang::t("Waiting for your login or password", "Ожидание логина или пароля")
-            : phase == "authenticating" ? Lang::t("Waiting for the sign-in server", "Ожидание ответа сервера авторизации")
-            : phase == "tunnel" ? Lang::t("Setting up the tunnel", "Создание туннеля")
-            : phase == "login" ? Lang::t("Contacting the sign-in server", "Соединение с сервером входа")
-            : Lang::t("Preparing", "Подготовка подключения");
-        phaseText += Lang::t(" · %1 s", " · %1 с").arg(vpn.value("phaseElapsedMs").toString().toLongLong() / 1000);
+        phaseText = state == "disconnecting" ? t("Closing the connection", "Закрытие соединения")
+            : phase == "credentials" ? t("Waiting for your login or password", "Ожидание логина или пароля")
+            : phase == "authenticating" ? t("Waiting for the sign-in server", "Ожидание ответа сервера авторизации")
+            : phase == "tunnel" ? t("Setting up the tunnel", "Создание туннеля")
+            : phase == "login" ? t("Contacting the sign-in server", "Соединение с сервером входа")
+            : t("Preparing", "Подготовка подключения");
+        // Which of the gateway's addresses is being tried, when the service says so.
+        if (state == "connecting" && m_attempt > 0 && m_attempts > 1)
+            phaseText += t(" · address %1 of %2", " · адрес %1 из %2").arg(m_attempt).arg(m_attempts);
+        phaseText += t(" · %1 s", " · %1 с").arg(vpn.value("phaseElapsedMs").toString().toLongLong() / 1000);
     }
-    ui->vpnPhaseLabel->setText(phaseText);
     const int next = state == "connected" ? STATUS_CONNECTED : state == "connecting" ? STATUS_CONNECTING
         : state == "disconnecting" ? STATUS_DISCONNECTING : STATUS_DISCONNECTED;
     {
@@ -1024,19 +2226,20 @@ void MainWindow::applyServiceStatus(const QJsonObject& status)
         QStringList parts;
         if (const int mtu = assigned.value("mtu").toInt(); mtu > 0) parts << QStringLiteral("MTU %1").arg(mtu);
         if (const int dpd = assigned.value("dpd").toInt(); dpd > 0)
-            parts << Lang::t("link check every %1 s", "проверка связи каждые %1 с").arg(dpd);
+            parts << t("link check every %1 s", "проверка связи каждые %1 с").arg(dpd);
         if (const int keepalive = assigned.value("keepalive").toInt(); keepalive > 0)
-            parts << Lang::t("keepalive %1 s", "keepalive %1 с").arg(keepalive);
+            parts << t("keepalive %1 s", "keepalive %1 с").arg(keepalive);
         if (const int idle = assigned.value("idleTimeout").toInt(); idle > 0)
-            parts << Lang::t("disconnects after %1 min idle", "отключение через %1 мин простоя").arg(qMax(1, idle / 60));
+            parts << t("disconnects after %1 min idle", "отключение через %1 мин простоя").arg(qMax(1, idle / 60));
         if (assigned.contains("routes")) {
             const int networks = assigned.value("routes").toInt();
-            parts << (networks > 0 ? Lang::t("%1 networks through the VPN", "через VPN — сетей: %1").arg(networks)
-                                   : Lang::t("all traffic through the VPN", "весь трафик через VPN"));
+            parts << (networks > 0 ? t("%1 networks through the VPN", "через VPN — сетей: %1").arg(networks)
+                                   : t("all traffic through the VPN", "весь трафик через VPN"));
         }
         const auto text = state == "connected" ? parts.join(QStringLiteral(" · ")) : QString();
         if (text != ui->assignedLabel->text()) {
             ui->assignedLabel->setText(text);
+            updateDetails();
             fitWindowHeight();
         }
     }
@@ -1048,6 +2251,8 @@ void MainWindow::applyServiceStatus(const QJsonObject& status)
         m_remoteVpnState = next;
         changeStatus(next);
     }
+    // After changeStatus(): the session clock belongs to the connected state.
+    setSubtitle(phaseText);
     updateStatusHeader();
 }
 
@@ -1199,6 +2404,21 @@ void MainWindow::showPreferences()
           "Пароль спросит, только если сервер потребует войти снова. Соединение, которое вы отключили сами, не восстанавливается."),
         reconnect, false, false, &dialog));
 
+    auto animations = new QCheckBox(&dialog);
+    animations->setObjectName("animationsBox");
+    animations->setChecked(Motion::preference());
+    layout->addWidget(SettingRow::create(t("Animations", "Анимация"),
+        Motion::systemReducesMotion()
+            ? t("Shows the connection being made and the traffic going through the VPN in motion. "
+                "Now off whatever is set here: the system setting “Reduce motion” is on.",
+                "Показывает в движении, как идёт подключение и как трафик проходит через VPN. "
+                "Сейчас отключена независимо от этой настройки: в системе включено «Уменьшение движения».")
+            : t("Shows the connection being made and the traffic going through the VPN in motion. "
+                "Off: the same is shown by still pictures.",
+                "Показывает в движении, как идёт подключение и как трафик проходит через VPN. "
+                "Выключено: то же самое показывается неподвижными изображениями."),
+        animations, false, false, &dialog));
+
     auto language = new QComboBox(&dialog);
     language->setObjectName("languageBox");
     language->addItem(t("As in the system", "Как в системе"), "system");
@@ -1250,6 +2470,9 @@ void MainWindow::showPreferences()
     ui->actionStartMinimized->setChecked(startHidden->isChecked());
     m_autoReconnect = reconnect->isChecked();
     if (!m_autoReconnect) { m_recovering = false; m_reconnectTimer->stop(); }
+    Motion::setPreference(animations->isChecked());
+    updateMotion();
+    update();
     const auto chosen = language->currentData().toString();
     const bool languageChanged = chosen != Lang::choiceStorage();
     Lang::setChoice(chosen);
@@ -1269,22 +2492,93 @@ void MainWindow::connectionError(const QString& error)
     emit connectionErrorChanged(error);
 }
 
+// The gateway of the chosen server as the service expects it; empty when no
+// server is chosen.
+QString MainWindow::selectedGateway() const
+{
+    StoredServer profile;
+    QString name = ui->serverList->currentText().trimmed();
+    QString gateway = !name.isEmpty() && profile.load(name) ? profile.get_server_gateway() : name;
+    if (!gateway.isEmpty() && !gateway.contains("://")) gateway.prepend("https://");
+    return gateway;
+}
+
+// Turning the block on closes the network at once. With a server chosen that
+// is what the user asked for: the service finds the address of the server
+// first and does not turn the block on when it cannot (a service older than
+// 1.3.3 was never asked about either). With no server chosen the network
+// closes with no way to the VPN, and the user is told first.
+bool MainWindow::killSwitchNeedsConfirmation(QString* reason) const
+{
+    if (m_shownStatus == STATUS_CONNECTED) return false; // the tunnel is up; nothing stops
+    if (!selectedGateway().isEmpty()) return false;
+    if (reason) *reason = Lang::t("No VPN server is chosen yet, so there will be no way to the VPN either until you connect to one.",
+        "Сервер VPN ещё не выбран, поэтому до подключения к серверу закрыт будет и путь к VPN.");
+    return true;
+}
+
+void MainWindow::askKillSwitchConfirmation(const QString& reason)
+{
+    m_confirmPending = true;
+    ui->confirmLabel->setText(Lang::t(
+        "The internet will stop right now and stay closed until a VPN connection is established.",
+        "Интернет отключится прямо сейчас и останется закрытым, пока не установится VPN-соединение.")
+        + QLatin1Char(' ') + reason);
+    ui->confirmCard->show();
+    fitWindowHeight();
+    syncTrayPanel();
+}
+
+void MainWindow::closeKillSwitchConfirmation()
+{
+    if (!m_confirmPending && ui->confirmCard->isHidden()) return;
+    m_confirmPending = false;
+    ui->confirmCard->hide();
+    fitWindowHeight();
+    syncTrayPanel();
+}
+
 void MainWindow::toggleKillSwitch(bool enabled)
 {
+    closeKillSwitchConfirmation();
+    QString reason;
+    if (enabled && m_networkClient && killSwitchNeedsConfirmation(&reason)) {
+        // Not yet: the switch goes back until the user has agreed.
+        {
+            QSignalBlocker blocker(ui->killSwitchCheckBox);
+            ui->killSwitchCheckBox->setChecked(m_confirmedArmed);
+        }
+        askKillSwitchConfirmation(reason);
+        return;
+    }
+    requestKillSwitch(enabled);
+}
+
+void MainWindow::requestKillSwitch(bool enabled)
+{
+    // A new command: what the previous one left on screen has been read.
+    m_commandError = {};
+    m_requestError.clear();
     if (m_networkClient) {
-        StoredServer profile;
-        QString name = ui->serverList->currentText();
-        QString gateway = enabled ? (profile.load(name) ? profile.get_server_gateway() : name) : QString();
-        if (!gateway.isEmpty() && !gateway.contains("://")) gateway.prepend("https://");
-        ui->killSwitchStatusLabel->setText(enabled ? Lang::t("Turning the block on…", "Включение блокировки…")
-            : Lang::t("Turning the block off…", "Выключение блокировки…"));
+        const QString gateway = enabled ? selectedGateway() : QString();
+        setKillSwitchStatus(enabled ? Lang::t("Turning the block on…", "Включение блокировки…")
+            : Lang::t("Turning the block off…", "Выключение блокировки…"), false);
         m_networkClient->request("firewall", {{"enabled", enabled}, {"gateway", gateway}},
             [this](const QJsonObject&, const QString& error) {
-                if (!error.isEmpty()) {
+                if (error.isEmpty()) return;
+                {
                     QSignalBlocker blocker(ui->killSwitchCheckBox);
                     ui->killSwitchCheckBox->setChecked(m_confirmedArmed);
-                    ui->killSwitchStatusLabel->setText(error);
                 }
+                // The service refused the command. That stays on screen until
+                // the user gives another one; status messages do not wipe it.
+                // A command that never reached the service is another matter:
+                // it says nothing about the block, and the state of "no
+                // service" is shown by the whole window already.
+                if (m_networkClient->available()) m_requestError = error;
+                Logger::instance().addMessage(error);
+                setKillSwitchStatus(serviceErrorText(error), true);
+                syncTrayPanel();
             });
         return;
     }
@@ -1313,7 +2607,7 @@ void MainWindow::toggleKillSwitch(bool enabled)
         m_killSwitchBusy = false;
         m_killSwitchError = error;
         if (ui->killSwitchCheckBox->isChecked() != enabled) {
-            toggleKillSwitch(ui->killSwitchCheckBox->isChecked());
+            requestKillSwitch(ui->killSwitchCheckBox->isChecked());
             return;
         }
         const bool armed = m_killSwitch->isArmed();
@@ -1325,6 +2619,7 @@ void MainWindow::toggleKillSwitch(bool enabled)
         OcSettings settings;
         settings.setValue("Settings/killSwitch", armed);
         refreshKillSwitch();
+        updateStatusHeader();
         if (m_connectAfterKillSwitch) {
             m_connectAfterKillSwitch = false;
             on_connectClicked();
@@ -1369,6 +2664,7 @@ void MainWindow::refreshKillSwitch()
     ui->killSwitchStatusLabel->setText(text);
     ui->killSwitchStatusLabel->setToolTip(text);
     ui->killSwitchStatusLabel->setAccessibleDescription(text);
+    updateStatusHeader();
 }
 
 void MainWindow::checkLatestVersion() const
@@ -1466,6 +2762,7 @@ void MainWindow::statsChanged(QString tx, QString rx, QString dtls)
     ui->downloadLabel->setText(rx);
     ui->uploadLabel->setText(tx);
     ui->cipherDTLSLabel->setText(dtls);
+    updateDetails();
 }
 
 void MainWindow::updateStats(const struct oc_stats* stats, QString dtls)
@@ -1504,12 +2801,115 @@ void MainWindow::reload_settings()
             }
         }
     }
+    refreshServerHosts();
+    updateServerList();
 }
 
-void MainWindow::blink_ui()
+// The sidebar marks the server the kill switch protects; for that every row
+// knows the host of its gateway.
+void MainWindow::refreshServerHosts()
 {
-    m_blinkDim = !m_blinkDim;
+    OcSettings settings;
+    for (int row = 0; row < ui->serverList->count(); ++row) {
+        QString gateway = settings.value(QStringLiteral(PREFIX) + ui->serverList->itemText(row) + "/server").toString();
+        if (!gateway.isEmpty() && !gateway.contains("://")) gateway.prepend("https://");
+        ui->serverList->setItemData(row, QUrl(gateway).host(), ServerListView::HostRole);
+    }
+}
+
+// Makes the named server the chosen one. The selector is editable, and for an
+// editable selector setCurrentText() only fills in the text: the chosen row,
+// which the sidebar shows, would stay where it was.
+void MainWindow::chooseServer(const QString& name)
+{
+    const int row = ui->serverList->findText(name);
+    if (row >= 0) ui->serverList->setCurrentIndex(row);
+    else ui->serverList->setEditText(name);
+}
+
+// The list follows the selector: the same servers, the same chosen one.
+void MainWindow::syncServerSelection()
+{
+    auto view = ui->serverListView;
+    const int row = ui->serverList->currentIndex();
+    const QModelIndex index = row >= 0 ? view->model()->index(row, view->modelColumn()) : QModelIndex();
+    if (view->currentIndex() != index) {
+        QSignalBlocker blocker(view->selectionModel());
+        view->setCurrentIndex(index);
+    }
+    // With its signals blocked the view does not follow the choice by itself.
+    if (index.isValid()) view->scrollTo(index);
+    view->viewport()->update();
+}
+
+void MainWindow::updateServerList()
+{
+    const bool empty = ui->serverList->count() == 0;
+    ui->serversEmptyLabel->setVisible(empty);
+    ui->serverListView->setVisible(!empty);
+    syncServerSelection();
     updateStatusHeader();
+}
+
+void MainWindow::connectToServer(int row)
+{
+    if (row < 0 || row >= ui->serverList->count()) return;
+    // Under a running session the choice of server is fixed.
+    if (!ui->serverList->isEnabled() || m_shownStatus != STATUS_DISCONNECTED) return;
+    ui->serverList->setCurrentIndex(row);
+    on_connectClicked();
+}
+
+// What the old "⋯" button offered, now for the row it is opened on: connect or
+// disconnect, the settings of the server (its name is changed there), removal,
+// and adding another server.
+QMenu* MainWindow::serverMenu(int row)
+{
+    using Lang::t;
+    auto menu = new QMenu(this);
+    menu->setObjectName("serverMenu");
+    const bool valid = row >= 0 && row < ui->serverList->count();
+    const bool chosen = valid && row == ui->serverList->currentIndex();
+    const bool session = !ui->serverList->isEnabled(); // connecting, connected or disconnecting
+    if (valid) {
+        if (chosen && session) {
+            auto stop = menu->addAction(m_shownStatus == STATUS_CONNECTING ? t("Cancel", "Отменить")
+                                                                           : t("Disconnect", "Отключиться"));
+            stop->setObjectName("serverMenuDisconnect");
+            stop->setEnabled(m_shownStatus != STATUS_DISCONNECTING);
+            connect(stop, &QAction::triggered, this, &MainWindow::on_disconnectClicked);
+        } else {
+            auto start = menu->addAction(t("Connect", "Подключиться"));
+            start->setObjectName("serverMenuConnect");
+            start->setEnabled(!session);
+            connect(start, &QAction::triggered, this, [this, row] { connectToServer(row); });
+        }
+        menu->addSeparator();
+        // The settings and the removal work on the chosen server, so the row is chosen first.
+        const auto choose = [this, row] {
+            if (ui->serverList->isEnabled()) ui->serverList->setCurrentIndex(row);
+            return ui->serverList->currentIndex() == row;
+        };
+        auto edit = menu->addAction(t("Server settings…", "Настройки сервера…"));
+        edit->setObjectName("serverMenuSettings");
+        edit->setEnabled(chosen || !session);
+        connect(edit, &QAction::triggered, this, [this, choose] { if (choose()) ui->actionEditSelectedProfile->trigger(); });
+        auto remove = menu->addAction(t("Remove the server…", "Удалить сервер…"));
+        remove->setObjectName("serverMenuRemove");
+        remove->setEnabled(chosen || !session);
+        connect(remove, &QAction::triggered, this, [this, choose] { if (choose()) ui->actionRemoveSelectedProfile->trigger(); });
+        menu->addSeparator();
+    }
+    menu->addAction(ui->actionNewProfile);
+    menu->addAction(ui->actionNewProfileAdvanced);
+    return menu;
+}
+
+void MainWindow::showServerMenu(const QModelIndex& index, const QPoint& position)
+{
+    auto menu = serverMenu(index.isValid() ? index.row() : -1);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    menu->popup(position);
 }
 
 void MainWindow::refreshConnectAvailability()
@@ -1529,10 +2929,10 @@ void MainWindow::refreshConnectAvailability()
 void MainWindow::changeStatus(int val)
 {
     m_shownStatus = val;
-    m_blinkDim = false;
     // Runs after the branch below has updated the controls.
-    const auto refreshHeader = qScopeGuard([this] { updateStatusHeader(); });
+    const auto refreshHeader = qScopeGuard([this] { updateDetails(); updateStatusHeader(); });
     if (val == STATUS_CONNECTED) {
+        signInSucceeded();
         if (m_recovering)
             notify(Lang::t("VPN is back", "VPN восстановлен"),
                 Lang::t("Connected to %1", "Подключено к %1").arg(ui->serverList->currentText()), false);
@@ -1540,8 +2940,11 @@ void MainWindow::changeStatus(int val)
         m_recovering = false;
         m_reconnectAttempts = 0;
         if (m_reconnectTimer) m_reconnectTimer->stop();
-
-        blink_timer->stop();
+        // A successful connection answers whatever the last firewall command left on screen.
+        m_commandError = {};
+        m_requestError.clear();
+        closeKillSwitchConfirmation();
+        if (!m_connectedAt) m_connectedAt = QDateTime::currentMSecsSinceEpoch();
 
         ui->serverList->setEnabled(false);
 
@@ -1550,14 +2953,7 @@ void MainWindow::changeStatus(int val)
             m_disconnectAction->setEnabled(true);
         }
 
-        ui->connectionButton->setText(Lang::t("Disconnect", "Отключиться"));
-
-        QFileSelector selector;
-        if (m_trayIcon) {
-            QIcon icon(selector.select(QStringLiteral(":/images/network-connected.png")));
-            icon.setIsMask(true);
-            m_trayIcon->setIcon(icon);
-        }
+        setActionText(Lang::t("Disconnect", "Отключиться"));
 
         this->ui->ipV4Label->setText(ip);
         this->ui->ipV6Label->setText(ip6);
@@ -1583,14 +2979,11 @@ void MainWindow::changeStatus(int val)
             m_trayIcon->setToolTip(Lang::t("Connected to %1", "Подключено к %1").arg(ui->serverList->currentText()));
         }
     } else if (val == STATUS_CONNECTING) {
+        if (m_signIn.active) m_signIn.started = true;
 
-        if (m_trayIcon) {
-            QFileSelector selector;
-            QIcon icon(selector.select(QStringLiteral(":/images/network-disconnected.png")));
-            icon.setIsMask(true);
-            m_trayIcon->setIcon(icon);
+        // The icon itself follows the state in updateStatusHeader().
+        if (m_trayIcon)
             m_trayIcon->setToolTip(Lang::t("Connecting to %1", "Подключение к %1").arg(ui->serverList->currentText()));
-        }
 
         ui->serverList->setEnabled(false);
 
@@ -1599,8 +2992,7 @@ void MainWindow::changeStatus(int val)
             m_disconnectAction->setEnabled(true);
         }
 
-        ui->connectionButton->setText(Lang::t("Cancel", "Отменить"));
-        blink_timer->start(1500);
+        setActionText(Lang::t("Cancel", "Отменить"));
 
         disconnect(ui->connectionButton, &QPushButton::clicked,
             this, &MainWindow::on_connectClicked);
@@ -1608,7 +3000,9 @@ void MainWindow::changeStatus(int val)
             this, &MainWindow::on_disconnectClicked,
             Qt::ConnectionType(Qt::QueuedConnection | Qt::UniqueConnection));
     } else if (val == STATUS_DISCONNECTED) {
-        blink_timer->stop();
+        // The Connect this state ends; one that was only just requested is not over.
+        if (m_signIn.started) endSignIn();
+        m_connectedAt = 0;
         if (this->timer->isActive()) {
             timer->stop();
         }
@@ -1631,16 +3025,9 @@ void MainWindow::changeStatus(int val)
         }
 
         ui->connectionButton->setEnabled(true);
-        ui->connectionButton->setText(Lang::t("Connect", "Подключиться"));
+        setActionText(Lang::t("Connect", "Подключиться"));
 
-        if (m_trayIcon) {
-            QFileSelector selector;
-            QIcon icon(selector.select(QStringLiteral(":/images/network-disconnected.png")));
-            icon.setIsMask(true);
-            m_trayIcon->setIcon(icon);
-
-            m_trayIcon->setToolTip(Lang::t("Not connected", "Не подключено"));
-        }
+        if (m_trayIcon) m_trayIcon->setToolTip(Lang::t("Not connected", "Не подключено"));
         disconnect(ui->connectionButton, &QPushButton::clicked,
             this, &MainWindow::on_disconnectClicked);
         connect(ui->connectionButton, &QPushButton::clicked,
@@ -1659,7 +3046,6 @@ void MainWindow::changeStatus(int val)
         emit readyToShutdown();
     } else if (val == STATUS_DISCONNECTING) {
         ui->connectionButton->setEnabled(false);
-        blink_timer->start(1500);
 
         if (m_trayIcon)
             m_trayIcon->setToolTip(Lang::t("Disconnecting from %1", "Отключение от %1").arg(ui->serverList->currentText()));
@@ -1745,10 +3131,341 @@ void MainWindow::quitAfterDisconnect()
     on_disconnectClicked();
 }
 
+// Quitting ends the VPN session and leaves the block where it is: from that
+// moment nothing passes until the application is started again. Said once, in
+// the path every Quit command takes (the application menu of macOS shows its
+// own "Quit" caption, so the caption of the action cannot say it there).
+bool MainWindow::confirmQuitWhileBlocked()
+{
+    using Lang::t;
+    if (!blockArmed() || m_serviceLost || m_quitRequested || qApp->property("previewMode").toBool()) return true;
+    QMessageBox box(isVisible() ? this : nullptr);
+    box.setObjectName("quitWhileBlockedBox");
+    box.setIcon(QMessageBox::Warning);
+    box.setWindowTitle(qApp->applicationName());
+    box.setText(t("The block stays on after you quit.", "После выхода блокировка останется включённой."));
+    box.setInformativeText(t(
+        "The VPN will be disconnected, and the network stays closed until you start the application and connect again. "
+        "To open the network, cancel and press “Turn the block off” first.",
+        "VPN отключится, а сеть останется закрытой, пока вы снова не запустите приложение и не подключитесь. "
+        "Чтобы открыть сеть, нажмите «Отмена» и сначала снимите блокировку."));
+    auto quit = box.addButton(t("Quit", "Выйти"), QMessageBox::AcceptRole);
+    quit->setObjectName("quitWhileBlockedQuit");
+    auto cancel = box.addButton(t("Cancel", "Отмена"), QMessageBox::RejectRole);
+    cancel->setObjectName("quitWhileBlockedCancel");
+    box.setDefaultButton(quit);
+    box.setEscapeButton(cancel);
+    box.exec();
+    return box.clickedButton() == quit;
+}
+
 void MainWindow::cancelDialogsQuietly()
 {
     const QScopedValueRollback<bool> byCode(m_dialogsCancelledByCode, true);
     emit cancelAuthDialogs();
+    // A confirmation the system store is still showing no longer has a
+    // question to answer: whatever it returns is dropped.
+    if (!m_signIn.reading.isEmpty()) {
+        const QString challenge = m_signIn.reading;
+        m_signIn.reading.clear();
+        // Its prompt goes off the screen too, where the system lets it go.
+        // The store answers "not confirmed" for it; with `reading` empty
+        // that answer is dropped like any late one.
+        SecretStore::cancelReads();
+        answerAuth(challenge, false, {});
+    }
+}
+
+// ---- Signing in ------------------------------------------------------------
+
+void MainWindow::wipe(QString& secret)
+{
+    secret.fill(QChar(0)); // detaches first if shared, then overwrites our buffer
+    secret.clear();
+}
+
+// The service names the field since 1.4; an older one is known by the title
+// it gives the question (vpninfo.cpp).
+bool MainWindow::isUsernamePrompt(const QJsonObject& event)
+{
+    if (event.value("secret").toBool() || !event.value("choices").toArray().isEmpty()) return false;
+    return event.value("field").toString() == QLatin1String("username")
+        || event.value("title").toString() == QStringLiteral("Логин VPN");
+}
+
+void MainWindow::beginSignIn(const QString& server, const QUrl& gateway, const QString& username)
+{
+    endSignIn();
+    m_signIn.active = true;
+    m_signIn.serial = ++m_signInSerial;
+    m_signIn.server = server;
+    m_signIn.host = gateway.host().toLower();
+    m_signIn.port = gateway.port(443);
+    m_signIn.profileUser = username;
+    m_passwordNote.clear();
+}
+
+// The Connect is over, one way or the other. Nothing typed outlives it.
+void MainWindow::endSignIn()
+{
+    wipe(m_signIn.pending);
+    // A confirmation still on screen has nothing left to confirm.
+    const bool reading = !m_signIn.reading.isEmpty();
+    m_signIn = {};
+    if (reading) SecretStore::cancelReads();
+}
+
+QString MainWindow::signInUser() const
+{
+    return m_signIn.typedUser.isEmpty() ? m_signIn.profileUser : m_signIn.typedUser;
+}
+
+// The offer is made for the first secret of a Connect of a saved server and
+// for a retry of that same field (handleAuthEvent decides which question it
+// is), when it is known whose password it is and there is a store to keep it in.
+bool MainWindow::mayOfferToRemember() const
+{
+    return m_signIn.active && !m_signIn.host.isEmpty() && !m_signIn.server.isEmpty()
+        && !signInUser().trimmed().isEmpty() && SecretStore::available();
+}
+
+void MainWindow::forgetStoredPassword()
+{
+    if (!m_signIn.storedSent || m_signIn.storedForgotten) return;
+    m_signIn.storedForgotten = true;
+    SecretStore::remove(m_signIn.host, m_signIn.port, m_signIn.storedUser);
+    StoredServer::set_password_remembered(m_signIn.server, false);
+    m_signIn.note = SavedPassword::rejectedNote();
+    Logger::instance().addMessage(QStringLiteral("The saved VPN password was not accepted by the server and was removed from the system store."));
+}
+
+// How a failed sign-in ended, by the error the service sent for it. A lost
+// connection or a broken answer after the form says nothing about the
+// password, and a remembered one must outlive it. The service names the two
+// cases with a code: "auth-refused" when the server turned the sign-in down,
+// another code ("auth-interrupted") for everything else. A service that sends
+// no code at all is an older one; its text is the same for both cases, and
+// there a password that may have been refused is not sent a second time.
+bool MainWindow::signInWasRefused(const QString& code, const QString& message)
+{
+    if (!code.isEmpty()) return code == QLatin1String("auth-refused");
+    return message.startsWith(QLatin1String("VPN authentication did not complete"));
+}
+
+void MainWindow::signInRefused()
+{
+    // What was typed first was not accepted: none of it is remembered.
+    wipe(m_signIn.pending);
+    forgetStoredPassword();
+}
+
+// "connected": the user name that worked is kept in the profile, and the
+// password too if that was asked for - under the gateway and the user name of
+// this Connect.
+void MainWindow::signInSucceeded()
+{
+    if (!m_signIn.active) return;
+    // The typed password leaves the record of the Connect before that record
+    // is copied, so there is one buffer of it and it is wiped on the way out.
+    QString password;
+    password.swap(m_signIn.pending);
+    const auto done = qScopeGuard([&password] { wipe(password); });
+    const SignIn attempt = m_signIn;
+    endSignIn();
+    // The profile may have been edited or removed while the connection was
+    // being made; then it is no longer the server this sign-in belongs to.
+    const auto profile = SavedPassword::ofProfile(attempt.server);
+    if (profile.server.isEmpty() || profile.host != attempt.host || profile.port != attempt.port
+        || profile.username != attempt.profileUser)
+        return;
+    const QString user = attempt.typedUser.isEmpty() ? attempt.profileUser : attempt.typedUser;
+    if (!attempt.typedUser.isEmpty() && attempt.typedUser != attempt.profileUser) {
+        // Another user name from now on: a password remembered for the former one goes.
+        if (!attempt.profileUser.trimmed().isEmpty() && StoredServer::password_remembered(attempt.server))
+            SavedPassword::forget({attempt.server, attempt.host, attempt.port, attempt.profileUser});
+        StoredServer::remember_username(attempt.server, attempt.typedUser);
+    }
+    if (password.isEmpty() || user.trimmed().isEmpty()) return;
+    QString detail;
+    if (SecretStore::save(attempt.host, attempt.port, user, password, &detail)) {
+        StoredServer::set_password_remembered(attempt.server, true);
+    } else {
+        // Not remembered, and that is all: the connection is up. The person
+        // is told in plain words; what the store said (a code) is for the log.
+        StoredServer::set_password_remembered(attempt.server, false);
+        if (!detail.isEmpty())
+            Logger::instance().addMessage(QStringLiteral("The system store did not keep the VPN password: %1").arg(detail.left(200)));
+        notify(Lang::t("The password was not saved", "Пароль не сохранён"),
+            Lang::t("The system store did not accept it. It will be asked for at the next connection.",
+                "Системное хранилище его не приняло. При следующем подключении пароль спросят снова."), false);
+    }
+}
+
+void MainWindow::answerAuth(const QString& challenge, bool accepted, const QString& answer)
+{
+    if (!m_networkClient) return;
+    m_networkClient->request("auth", {{"challenge", challenge}, {"accepted", accepted},
+        {"answer", accepted ? answer : QString()}});
+}
+
+// The service names its questions in one language; the window shows them in
+// the chosen one. A title it does not know is shown as received.
+static QString authTitle(const QString& title)
+{
+    static const struct { const char* sent; const char* english; } known[] = {
+        {"Логин VPN", "VPN user name"},
+        {"Пароль VPN", "VPN password"},
+        {"Группа доступа VPN", "VPN access group"},
+        {"Выбор параметра VPN", "VPN option"},
+        {"Дополнительные данные VPN", "More VPN sign-in data"},
+    };
+    if (Lang::russian()) return title;
+    for (const auto& item : known)
+        if (title == QString::fromUtf8(item.sent)) return QString::fromLatin1(item.english);
+    return title;
+}
+
+// One field of the sign-in at a time, as the service asks for it.
+void MainWindow::handleAuthEvent(const QJsonObject& event)
+{
+    const bool choice = !event.value("choices").toArray().isEmpty();
+    const bool secret = !choice && event.value("secret").toBool();
+    const bool username = isUsernamePrompt(event);
+    // The user name asked again after a secret was sent: the form came back.
+    if (m_signIn.active && username && m_signIn.secretAnswered) signInRefused();
+    if (!secret) { showInputPrompt(event, username); return; }
+    if (!m_signIn.active) { showSecretPrompt(event, false); return; }
+
+    const QString label = event.value("label").toString();
+    if (++m_signIn.secrets > 1) {
+        // The same field once more is a retry: what was sent was not
+        // accepted, and what is typed now may be remembered in its place.
+        // Any other secret is a one-time code or the like and is never
+        // offered to be remembered. Neither is answered from the store.
+        const bool retry = label == m_signIn.firstSecretLabel;
+        if (retry) signInRefused();
+        showSecretPrompt(event, retry && mayOfferToRemember());
+        return;
+    }
+    m_signIn.firstSecretLabel = label;
+    const QString user = signInUser();
+    if (!SavedPassword::stored({m_signIn.server, m_signIn.host, m_signIn.port, user})) {
+        showSecretPrompt(event, mayOfferToRemember());
+        return;
+    }
+    // A password is remembered for this gateway and this user. The system
+    // asks the person to confirm; the window stays in use meanwhile.
+    const QString challenge = event.value("challenge").toString();
+    const quint64 serial = m_signIn.serial;
+    m_signIn.reading = challenge;
+    const QPointer<MainWindow> self(this);
+    // The prompt belongs to this window, which stays where it is; the small
+    // panel next to the clock hides as soon as something else gets the focus.
+    SecretStore::read(m_signIn.host, m_signIn.port, user, this, SavedPassword::confirmationReason(m_signIn.server),
+        [self, serial, challenge, user, event](SecretStore::Result result, QString password, QString detail) {
+            if (!self || !self->m_signIn.active || self->m_signIn.serial != serial
+                || self->m_signIn.reading != challenge) {
+                wipe(password); // cancelled or over meanwhile
+                return;
+            }
+            auto& attempt = self->m_signIn;
+            attempt.reading.clear();
+            if (result == SecretStore::Result::Ok && !password.isEmpty()) {
+                attempt.storedSent = true;
+                attempt.storedUser = user;
+                attempt.secretAnswered = true;
+                self->answerAuth(challenge, true, password);
+                wipe(password);
+                return;
+            }
+            wipe(password);
+            // Not confirmed, or the store failed: the password is typed as
+            // usual. What is stored stays as it is.
+            if (result == SecretStore::Result::Failed)
+                Logger::instance().addMessage(QStringLiteral("The system store did not return the saved VPN password: %1")
+                    .arg(detail.left(200)));
+            self->showSecretPrompt(event, self->mayOfferToRemember());
+        });
+}
+
+// A user name, another text or a choice: the plain input window.
+void MainWindow::showInputPrompt(const QJsonObject& event, bool username)
+{
+    auto dialog = new QInputDialog(this);
+    dialog->setWindowTitle(authTitle(event.value("title").toString()));
+    dialog->setWindowModality(Qt::NonModal);
+    // In the language of the interface, as in the password window: no Qt
+    // translation is installed, so the defaults would stay English.
+    dialog->setOkButtonText(Lang::t("OK", "OK"));
+    dialog->setCancelButtonText(Lang::t("Cancel", "Отмена"));
+    const auto label = event.value("label").toString();
+    const auto message = event.value("message").toString();
+    QString text = (message.isEmpty() ? label : message + "\n\n" + label).toHtmlEscaped();
+    if (m_signIn.active && !m_signIn.note.isEmpty()) {
+        text = m_signIn.note.toHtmlEscaped() + QStringLiteral("<br><br>") + text.replace(QLatin1Char('\n'), QStringLiteral("<br>"));
+        m_signIn.note.clear();
+    }
+    dialog->setLabelText(text);
+    QStringList choices;
+    for (const auto& choice : event.value("choices").toArray()) choices << choice.toString();
+    if (!choices.isEmpty()) {
+        dialog->setComboBoxItems(choices); dialog->setComboBoxEditable(false);
+    } else {
+        dialog->setTextEchoMode(QLineEdit::Normal);
+        // The name that will be sent is shown, to be kept or corrected.
+        if (username && m_signIn.active) dialog->setTextValue(signInUser());
+    }
+    const quint64 serial = m_signIn.active ? m_signIn.serial : 0;
+    const QString challenge = event.value("challenge").toString();
+    ++m_authOpen;
+    connect(this, &MainWindow::cancelAuthDialogs, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::finished, this, [this, dialog, challenge, username, serial](int result) {
+        --m_authOpen;
+        const bool accepted = result == QDialog::Accepted;
+        // Closing the sign-in window is the user's "no": do not ask again by ourselves.
+        if (!accepted && !m_dialogsCancelledByCode) m_userDisconnect = true;
+        const QString answer = accepted ? dialog->textValue() : QString();
+        if (accepted && username && serial && m_signIn.active && m_signIn.serial == serial)
+            m_signIn.typedUser = answer.left(1024);
+        answerAuth(challenge, accepted, answer);
+        dialog->setTextValue({}); dialog->deleteLater();
+    });
+    dialog->show();
+}
+
+// A password or another secret. `offerRemember`: with "Remember the password".
+void MainWindow::showSecretPrompt(const QJsonObject& event, bool offerRemember)
+{
+    const auto label = event.value("label").toString();
+    const auto message = event.value("message").toString();
+    QString note;
+    if (m_signIn.active) { note = m_signIn.note; m_signIn.note.clear(); }
+    auto dialog = new SecretPrompt(authTitle(event.value("title").toString()),
+        message.isEmpty() ? label : message + "\n\n" + label, offerRemember, note, this);
+    const quint64 serial = m_signIn.active ? m_signIn.serial : 0;
+    const QString challenge = event.value("challenge").toString();
+    ++m_authOpen;
+    connect(this, &MainWindow::cancelAuthDialogs, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::finished, this, [this, dialog, challenge, serial](int result) {
+        --m_authOpen;
+        const bool accepted = result == QDialog::Accepted;
+        // Closing the sign-in window is the user's "no": do not ask again by ourselves.
+        if (!accepted && !m_dialogsCancelledByCode) m_userDisconnect = true;
+        QString answer = dialog->takeSecret();
+        if (accepted && serial && m_signIn.active && m_signIn.serial == serial) {
+            m_signIn.secretAnswered = true;
+            // Kept only until this Connect reports "connected" or ends.
+            if (dialog->remember) {
+                wipe(m_signIn.pending);
+                if (dialog->rememberChecked() && !answer.isEmpty())
+                    m_signIn.pending = QString(answer.constData(), answer.size());
+            }
+        }
+        answerAuth(challenge, accepted, answer);
+        wipe(answer);
+        dialog->deleteLater();
+    });
+    dialog->show();
 }
 
 void MainWindow::notify(const QString& title, const QString& text, bool warning)
@@ -1799,7 +3516,7 @@ void MainWindow::scheduleReconnect()
     ++m_reconnectAttempts;
     m_reconnectTimer->start(seconds * 1000);
     if (ui->vpnPhaseLabel->text().isEmpty() || m_shownStatus == STATUS_DISCONNECTED)
-        ui->vpnPhaseLabel->setText(Lang::t("Connection lost. Reconnecting in %1 s…",
+        setSubtitle(Lang::t("Connection lost. Reconnecting in %1 s…",
             "Соединение прервано. Повтор через %1 с…").arg(seconds));
     syncTrayPanel();
 }
@@ -1849,8 +3566,7 @@ void MainWindow::on_connectClicked()
     if (m_networkClient && (m_connectRequestPending || m_remoteVpnState == STATUS_CONNECTING
             || m_remoteVpnState == STATUS_CONNECTED || m_remoteVpnState == STATUS_DISCONNECTING))
         return;
-    ui->vpnErrorLabel->clear(); ui->vpnErrorLabel->hide();
-    fitWindowHeight();
+    showVpnError({});
     if (m_killSwitch && m_killSwitchBusy) {
         m_connectAfterKillSwitch = true;
         ui->killSwitchStatusLabel->setText(Lang::t("Applying Kill switch — VPN connection will start next…", "Включается блокировка — после этого начнётся подключение к VPN…"));
@@ -1930,6 +3646,7 @@ void MainWindow::on_connectClicked()
                 index = ui->serverList->count() - 1;
             }
             ui->serverList->setCurrentIndex(index);
+            refreshServerHosts();
         }
 
         if (name.compare(ui->serverList->currentText()) != 0) {
@@ -1961,6 +3678,7 @@ void MainWindow::on_connectClicked()
         if (const auto options = ss->service_options(); !options.isEmpty())
             request.insert("options", options);
         minimize_on_connect = ss->get_minimize();
+        const QString signInServer = ss->get_label(), signInUsername = ss->get_username();
         const bool unsupportedFiles = !ss->get_cert_file().isEmpty() || !ss->get_ca_cert_file().isEmpty()
             || !ss->get_vpnc_script_filename().isEmpty() || !ss->get_interface_name().isEmpty();
         delete ss;
@@ -1970,9 +3688,13 @@ void MainWindow::on_connectClicked()
             return;
         }
         m_connectRequestPending = true;
-        m_networkClient->request("connect", request, [this](const QJsonObject&, const QString& error) {
+        beginSignIn(signInServer, turl, signInUsername);
+        const quint64 signIn = m_signIn.serial;
+        m_networkClient->request("connect", request, [this, signIn](const QJsonObject&, const QString& error) {
             m_connectRequestPending = false;
-            if (!error.isEmpty()) connectionError(error);
+            if (error.isEmpty()) return;
+            if (m_signIn.active && m_signIn.serial == signIn) endSignIn(); // refused: there is no Connect
+            connectionError(error);
         });
         return;
     }
@@ -2064,6 +3786,13 @@ void MainWindow::closeEvent(QCloseEvent* event)
         QMainWindow::closeEvent(event);
         return;
     }
+    // Closing the window quits the application here. Asked by the user (not
+    // by a log-out or by Quit, which has asked already), it gets the same
+    // word about a block that stays.
+    if (event->spontaneous() && !confirmQuitWhileBlocked()) {
+        event->ignore();
+        return;
+    }
     event->accept();
     if (m_trayIcon && m_disconnectAction->isEnabled()) {
         quitAfterDisconnect();
@@ -2097,6 +3826,18 @@ void MainWindow::readSettings()
     settings.beginGroup("MainWindow");
     if (settings.contains("geometry")) {
         restoreGeometry(settings.value("geometry").toByteArray());
+        // A geometry saved by a version with the narrow one-column window.
+        // Widened where it stood, it may reach past the edge of the screen.
+        if (width() < 680) {
+            const QScreen* display = screen(); // the one the narrow window was on
+            resize(700, qMax(height(), 460));
+            if (display) {
+                const QRect area = display->availableGeometry();
+                const QSize outer = frameGeometry().size();
+                move(qMax(area.left(), qMin(x(), area.right() + 1 - outer.width())),
+                    qMax(area.top(), qMin(y(), area.bottom() + 1 - outer.height())));
+            }
+        }
     }
 
     //remove old settings if they exist
@@ -2145,6 +3886,7 @@ void MainWindow::writeSettings()
     settings.setValue("minimizeTheApplicationInsteadOfClosing", ui->actionMinimizeTheApplicationInsteadOfClosing->isChecked());
     settings.setValue("startMinimized", ui->actionStartMinimized->isChecked());
     settings.setValue("autoReconnect", m_autoReconnect);
+    settings.setValue("animations", Motion::preference());
     settings.setValue("singleInstanceMode", ui->actionSingleInstanceMode->isChecked());
     settings.setValue("logLevel", this->get_log_level());
     settings.endGroup();
@@ -2188,11 +3930,16 @@ void MainWindow::createTrayIcon()
         if (ui->serverList->isEnabled()) ui->serverList->setCurrentIndex(index);
         syncTrayPanel();
     });
+    m_trayPanel->setStyleSheet(Appearance::styleSheet(m_darkStyle));
     connect(m_trayPanel->action, &QPushButton::clicked, this, [this] { ui->connectionButton->click(); });
     connect(m_trayPanel->killSwitch, &QCheckBox::clicked, this, [this] {
         ui->killSwitchCheckBox->click();
         syncTrayPanel();
     });
+    connect(m_trayPanel->blockOff, &QPushButton::clicked, this, [this] { ui->killSwitchOffButton->click(); });
+    connect(m_trayPanel->confirmOn, &QPushButton::clicked, this, [this] { ui->killSwitchConfirmButton->click(); });
+    connect(m_trayPanel->confirmCancel, &QPushButton::clicked, this, [this] { ui->killSwitchCancelButton->click(); });
+    connect(m_trayPanel, &TrayPanel::hidden, this, &MainWindow::updateMotion);
     connect(m_trayPanel->openWindow, &QPushButton::clicked, this, &MainWindow::showMainWindow);
     connect(m_trayPanel->quit, &QPushButton::clicked, this, [this] {
         m_trayPanel->hide();
@@ -2204,14 +3951,36 @@ void MainWindow::createTrayIcon()
         if (m_trayPanel->isVisible()) syncTrayPanel();
         else m_panelTimer->stop();
     });
-    connect(m_trayPanel, &TrayPanel::shown, this, [this] { syncTrayPanel(); m_panelTimer->start(); });
+    connect(m_trayPanel, &TrayPanel::shown, this, [this] { syncTrayPanel(); updateMotion(); m_panelTimer->start(); });
 }
 
+// One click opens the small panel at once, a double click the main window.
+// Windows reports a double click as a click followed by a double click; a
+// panel that is already open may take the second click for itself, and then
+// two clicks arrive instead. Both end the same way: the window in front and
+// no panel left open.
 void MainWindow::iconActivated(QSystemTrayIcon::ActivationReason reason)
 {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const int pair = QApplication::doubleClickInterval();
     switch (reason) {
-    case QSystemTrayIcon::Trigger:
     case QSystemTrayIcon::DoubleClick:
+        m_trayDoubleClickAt = now;
+        m_trayClickAt = 0;
+        showMainWindow();
+        break;
+    case QSystemTrayIcon::Trigger:
+        // The release of a double click, where the system reports it too.
+        if (now - m_trayDoubleClickAt < pair) break;
+        if (now - m_trayClickAt < pair) {
+            m_trayDoubleClickAt = now;
+            m_trayClickAt = 0;
+            showMainWindow();
+            break;
+        }
+        m_trayClickAt = now;
+        toggleTrayPanel();
+        break;
     case QSystemTrayIcon::MiddleClick:
         toggleTrayPanel();
         break;
@@ -2237,7 +4006,7 @@ void MainWindow::on_actionNewProfile_triggered()
     }
 
     reload_settings();
-    ui->serverList->setCurrentText(dialog.getNewProfileName());
+    chooseServer(dialog.getNewProfileName());
 }
 
 void MainWindow::on_actionNewProfileAdvanced_triggered()
@@ -2248,7 +4017,7 @@ void MainWindow::on_actionNewProfileAdvanced_triggered()
     }
 
     reload_settings();
-    ui->serverList->setCurrentText(dialog.profileName());
+    chooseServer(dialog.profileName());
 }
 
 void MainWindow::on_actionEditSelectedProfile_triggered()
@@ -2259,20 +4028,25 @@ void MainWindow::on_actionEditSelectedProfile_triggered()
     }
 
     reload_settings();
-    ui->serverList->setCurrentText(dialog.profileName());
+    chooseServer(dialog.profileName());
 }
 
 #define PREFIX "server:" // LCA: remote this...
 void MainWindow::on_actionRemoveSelectedProfile_triggered()
 {
     QMessageBox mbox;
+    mbox.setObjectName("removeServerBox");
     mbox.setText(Lang::t("Are you sure you want to remove '%1' host?", "Удалить сервер «%1» из списка?").arg(ui->serverList->currentText()));
     mbox.setStandardButtons(QMessageBox::Cancel);
     mbox.setDefaultButton(QMessageBox::Cancel);
+    mbox.button(QMessageBox::Cancel)->setText(Lang::t("Cancel", "Отмена"));
     const auto remove = mbox.addButton(Lang::t("Remove", "Удалить"), QMessageBox::DestructiveRole);
+    remove->setObjectName("removeServerConfirm");
     mbox.exec();
 
     if (mbox.clickedButton() == remove) {
+        // A password remembered for this server goes with it.
+        SavedPassword::forget(SavedPassword::ofProfile(ui->serverList->currentText()));
         OcSettings settings;
         QString prefix = PREFIX;
         for (const auto& key : settings.allKeys()) {
