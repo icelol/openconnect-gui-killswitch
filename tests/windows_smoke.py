@@ -270,14 +270,18 @@ def as_system(program,argument):
 def as_another_person(program,argument):
     """The exit code for a person without administrator rights who signs in here. The account lives as long as the question."""
     name='ocgui-ci-78196d3a'
-    return int(powershell(
+    # The program writes into the same output: the code stands on a line of its own behind that.
+    said=powershell(
         "$s=ConvertTo-SecureString ('Aa1!'+[guid]::NewGuid()) -AsPlainText -Force;"
         "New-LocalUser "+name+" -Password $s | Out-Null;"
         "try{Add-LocalGroupMember -SID S-1-5-32-545 -Member "+name+";"
         "$c=New-Object System.Management.Automation.PSCredential(($env:COMPUTERNAME+'\\"+name+"'),$s);"
         "$p=Start-Process -FilePath '"+native(program)+"' -ArgumentList '"+argument+"' -Credential $c -WorkingDirectory $env:SystemRoot -WindowStyle Hidden -PassThru;"
-        "$null=$p.Handle;if(-not $p.WaitForExit(60000)){throw 'It does not end'};$p.ExitCode}"
-        "finally{Remove-LocalUser "+name+"}",timeout=150))
+        "$null=$p.Handle;if(-not $p.WaitForExit(60000)){throw 'It does not end'};'exit code '+$p.ExitCode}"
+        "finally{Remove-LocalUser "+name+"}",timeout=150)
+    code=re.search(r'^exit code (-?\d+)\s*\Z',said,re.M)
+    assert code,'No exit code of the other person: '+said[-600:]
+    return int(code[1])
 
 def update_over_files_in_use(installer,runtime,run):
     """The old program must not outlive an update because its file was in use for a moment."""
