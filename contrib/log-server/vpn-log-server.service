@@ -1,0 +1,48 @@
+# Log server of OpenConnect Kill Switch as a service of systemd. README.md
+# explains it.
+#
+#  1. A user of its own, without a password and without a shell:
+#         useradd --system --home-dir /var/lib/vpn-logs --shell /usr/sbin/nologin vpnlogs
+#  2. Copy log_server.py to /opt/vpn-log-server/, and logs.crt with logs.key,
+#     made by make-key.sh, to /etc/vpn-log-server/ (owner root, group vpnlogs,
+#     the key with mode 0640).
+#  3. Save this file as /etc/systemd/system/vpn-log-server.service, change the
+#     line marked CHANGE, then:
+#         systemctl daemon-reload && systemctl enable --now vpn-log-server
+#
+# systemd makes the folder /var/lib/vpn-logs and gives it to that user.
+# "journalctl -u vpn-log-server" shows one line for every upload.
+
+[Unit]
+Description=Log server of OpenConnect Kill Switch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=vpnlogs
+Group=vpnlogs
+StateDirectory=vpn-logs
+StateDirectoryMode=0750
+# Files for the user and its group, for nobody else.
+UMask=0027
+# CHANGE: the address of this server, and the addresses given to VPN clients
+ExecStart=/usr/bin/python3 /opt/vpn-log-server/log_server.py --dir /var/lib/vpn-logs --cert /etc/vpn-log-server/logs.crt --key /etc/vpn-log-server/logs.key --listen 10.20.0.7:8514 --allow 10.20.200.0/22
+Restart=on-failure
+RestartSec=5
+
+# It needs its folder and the network, and nothing else of this computer.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

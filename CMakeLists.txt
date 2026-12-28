@@ -36,13 +36,14 @@ set(PRODUCT_NAME_COPYRIGHT_FULL "Copyright © 2014-2015 Red Hat Inc.<br>Copyrigh
 # The application name / main window title / installer app name
 set(APP_NAME "OpenConnect VPN + Kill Switch")
 # The URL for determining the latest release
-set(GITLAB_LATEST_RELEASE_URL "https://api.github.com/repos/icelol/openconnect-gui-killswitch/releases/latest")
+set(APP_LATEST_RELEASE_URL "https://api.github.com/repos/icelol/openconnect-gui-killswitch/releases/latest")
 # The URL for the latest release
 set(APP_RELEASES_URL "https://github.com/icelol/openconnect-gui-killswitch/releases")
+set(APP_ISSUES_URL "https://github.com/icelol/openconnect-gui-killswitch/issues")
+# A fork can put its own addresses into this file.
+include("${CMAKE_SOURCE_DIR}/project-links.cmake" OPTIONAL)
 # The URL for downloading the latest release
 set(APP_DOWNLOAD_WIN_URL "${APP_RELEASES_URL}")
-
-set(APP_ISSUES_URL "https://github.com/icelol/openconnect-gui-killswitch/issues")
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/CMake/Modules/")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/CMake/Includes/")
@@ -90,6 +91,9 @@ endif()
 add_subdirectory(src)
 
 include(CTest)
+# The IKEv2 engine is a program of its own, in C.
+enable_language(C)
+add_subdirectory(src/ikev2)
 if(BUILD_TESTING AND (APPLE OR WIN32))
     add_subdirectory(tests)
 endif()

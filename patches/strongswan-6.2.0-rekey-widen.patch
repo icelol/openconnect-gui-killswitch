@@ -1,0 +1,23 @@
+Let a client learn new networks when a CHILD_SA is rekeyed.
+
+Since 6.0.2 strongSwan proposes and accepts only the traffic selectors the old SA
+had. The setting <ns>.rekey_reuse_ts = no brings back the earlier behaviour: the
+configured ones, 0.0.0.0/0 here, narrowed by the gateway.
+
+--- a/src/libcharon/sa/ikev2/tasks/child_create.c
++++ b/src/libcharon/sa/ikev2/tasks/child_create.c
+@@ -2924,6 +2924,14 @@
+ 			/* reuse the KE method negotiated previously */
+ 			this->ke_method = ke_method;
+ 		}
++	}
++
++	/* a remote access client asks for everything again and takes whatever the
++	 * gateway allows by now: RFC 7296, 2.9.2 permits a superset */
++	if (this->rekey && !lib->settings->get_bool(lib->settings,
++									"%s.rekey_reuse_ts", TRUE, lib->ns))
++	{
++		return;
+ 	}
+ 
+ 	/* use previously negotiated traffic selectors */

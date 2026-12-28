@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "WindowsSystemService.h"
+#include "ServiceLog.h"
 #include "NetworkGuard.h"
+#include "OfficePolicy.h"
 #include "WindowsInterfaceQuit.h"
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QJsonDocument>
-#include <QRegularExpression>
+#include <QProcess>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QThread>
@@ -16,6 +18,7 @@
 #endif
 #include <atomic>
 #include <cstdio>
+#include <io.h>
 // clang-format off
 #include <windows.h>
 #include <aclapi.h>
@@ -32,7 +35,6 @@ SERVICE_STATUS_HANDLE statusHandle = nullptr;
 std::atomic<bool> stopRequested{ false };
 std::function<int()> serviceLoop;
 int serviceResult = 1;
-QString ownerSid;
 
 struct Handle {
     HANDLE value = nullptr;
@@ -100,18 +102,140 @@ void WINAPI serviceMain(DWORD, LPWSTR*)
     serviceResult = serviceLoop();
     report(SERVICE_STOPPED, serviceResult ? ERROR_SERVICE_SPECIFIC_ERROR : NO_ERROR);
 }
+// The processes of the service belong to the system: an administrator has to
+// claim the right to debug before one of them can be waited for or ended.
+void claimDebugging()
+{
+    Handle token;
+    TOKEN_PRIVILEGES wanted{};
+    wanted.PrivilegeCount = 1;
+    wanted.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token.value)
+        && LookupPrivilegeValueW(nullptr, L"SeDebugPrivilege", &wanted.Privileges[0].Luid))
+        AdjustTokenPrivileges(token.value, FALSE, &wanted, 0, nullptr, nullptr);
+}
+// The process of the service, to wait for its end. Null when there is none.
+HANDLE serviceProcess(SC_HANDLE service)
+{
+    SERVICE_STATUS_PROCESS state{};
+    DWORD size = 0;
+    if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&state), sizeof(state), &size) || !state.dwProcessId)
+        return nullptr;
+    claimDebugging();
+    return OpenProcess(SYNCHRONIZE, FALSE, state.dwProcessId);
+}
 bool stopService(SC_HANDLE service)
 {
+    // "Stopped" is said by a process that still runs and still holds the files
+    // of the program: an installer that writes them right away finds them in use.
+    Handle process{ serviceProcess(service) };
     SERVICE_STATUS state{};
     ControlService(service, SERVICE_CONTROL_STOP, &state);
     for (int i = 0; i < 150; ++i) {
         if (!QueryServiceStatus(service, &state))
             return false;
-        if (state.dwCurrentState == SERVICE_STOPPED)
+        if (state.dwCurrentState == SERVICE_STOPPED) {
+            if (process.value)
+                WaitForSingleObject(process.value, 10000);
             return true;
+        }
         QThread::msleep(100);
     }
     return false;
+}
+// The way out of a blocked network must not depend on a process that hangs.
+bool endProcess(DWORD pid)
+{
+    claimDebugging();
+    Handle process{ OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid) };
+    return process.value && TerminateProcess(process.value, 1) && WaitForSingleObject(process.value, 3000) == WAIT_OBJECT_0;
+}
+// Stops the service even if it does not listen any more.
+bool endService(SC_HANDLE service)
+{
+    if (stopService(service))
+        return true;
+    SERVICE_STATUS_PROCESS state{};
+    const auto look = [&] {
+        DWORD size = 0;
+        return QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, reinterpret_cast<BYTE*>(&state), sizeof(state), &size) != FALSE;
+    };
+    if (!look())
+        return false;
+    std::fprintf(stderr, "The service does not stop and is ended.\n");
+    const DWORD stuck = state.dwProcessId;
+    if (stuck && !endProcess(stuck))
+        return false;
+    // Windows starts it again, after a second as a rule (see install()). That
+    // one is told to stop like any other, or it would load the block anew.
+    for (int i = 0; i < 60 && look() && (!state.dwProcessId || state.dwProcessId == stuck || state.dwCurrentState == SERVICE_START_PENDING); ++i)
+        QThread::msleep(100);
+    return stopService(service);
+}
+QFileInfo ikev2Engine() { return QFileInfo(QCoreApplication::applicationDirPath() + "/ocgui-ikev2.exe"); }
+// What speaks IKEv2 for the service (src/ikev2) ends by itself when the service
+// is gone. One that hangs is ended.
+void endIkev2()
+{
+    const auto engine = ikev2Engine();
+    if (!engine.exists())
+        return;
+    const auto running = [&] {
+        std::vector<DWORD> found;
+        Handle all{ CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        PROCESSENTRY32W one{};
+        one.dwSize = sizeof(one);
+        if (all.value == INVALID_HANDLE_VALUE || !Process32FirstW(all.value, &one))
+            return found;
+        do {
+            if (engine.fileName().compare(QString::fromWCharArray(one.szExeFile), Qt::CaseInsensitive))
+                continue;
+            Handle process{ OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, one.th32ProcessID) };
+            std::vector<wchar_t> path(32768);
+            DWORD length = DWORD(path.size());
+            if (process.value && QueryFullProcessImageNameW(process.value, 0, path.data(), &length)
+                && QFileInfo(QString::fromWCharArray(path.data(), int(length))) == engine)
+                found.push_back(one.th32ProcessID);
+        } while (Process32NextW(all.value, &one));
+        return found;
+    };
+    for (int i = 0; i < 50 && !running().empty(); ++i)
+        QThread::msleep(100);
+    for (const auto pid : running())
+        if (!endProcess(pid))
+            std::fprintf(stderr, "ocgui-ikev2.exe (%lu) cannot be ended. Restart the computer.\n", pid);
+}
+// Nothing stays led into the tunnel of an engine that is gone or hangs.
+void cleanUpAfterIkev2()
+{
+    const auto engine = ikev2Engine();
+    if (!engine.exists())
+        return;
+    auto clean = new QProcess;
+    clean->start(engine.absoluteFilePath(), { "--clean", "--left" });
+    bool ended = clean->waitForFinished(5000);
+    if (!ended) {
+        clean->kill();
+        ended = clean->waitForFinished(1000);
+    }
+    if (ended)
+        delete clean; // otherwise its destructor would wait half a minute more
+}
+// The mode "block outside the office" would close the network again a moment
+// after a recovery. This note holds it back for a day: OfficeMode reads it when
+// the service starts.
+bool suspendOfficeMode(QString& error)
+{
+    const QDir directory(WindowsSystemService::directory());
+    if (!directory.exists("office-state.json") && !QFile::exists(Office::Policy::systemFile()))
+        return true;
+    QSaveFile note(directory.filePath("office-suspended"));
+    const auto text = QByteArray::number(QDateTime::currentSecsSinceEpoch() + 24 * 60 * 60) + '\n';
+    if (!note.open(QIODevice::WriteOnly) || note.write(text) != text.size() || !note.commit()) {
+        error = note.errorString();
+        return false;
+    }
+    return WindowsSystemService::protectFile(note.fileName(), error);
 }
 }
 
@@ -259,57 +383,70 @@ bool WindowsSystemService::prepareEnvironment(QString& error)
     return true;
 }
 
-QString WindowsSystemService::allowedUser()
+QString ServiceUsers::file()
 {
-    if (!ownerSid.isEmpty())
-        return ownerSid;
-    const auto path = QDir(directory()).filePath("service.json");
-    if (!trustedFile(path))
-        return {};
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly) || file.size() > 4096)
-        return {};
-    ownerSid = QJsonDocument::fromJson(file.readAll()).object().value("userSid").toString();
-    return ownerSid;
+    return QDir(WindowsSystemService::directory()).filePath("service.json");
 }
 
-bool WindowsSystemService::trustedClient(qintptr descriptor)
+bool ServiceUsers::read(const QString& path, ServiceUsers& users, QJsonObject* fields)
+{
+    QFile config(path);
+    return WindowsSystemService::trustedFile(path) && config.open(QIODevice::ReadOnly) && config.size() <= 4096
+        && parse(config.readAll(), users, fields);
+}
+
+bool ServiceUsers::write(const QString& path, const QJsonObject& fields, QString& error) const
+{
+    QSaveFile config(path);
+    const auto json = toJson(fields);
+    if (!config.open(QIODevice::WriteOnly) || config.write(json) != json.size() || !config.commit()) {
+        error = QString("%1 cannot be written").arg(path);
+        return false;
+    }
+    return WindowsSystemService::protectFile(path, error);
+}
+
+QString ServiceUsers::personHere()
+{
+    // Without a desktop it is the account of the installer, and the system
+    // account, which management systems use, is nobody.
+    const auto sid = desktopSid();
+    return person(sid) ? sid : QString();
+}
+
+bool WindowsSystemService::trustedClient(qintptr descriptor, const ServiceUsers& users, QString& account)
 {
     const auto pipe = reinterpret_cast<HANDLE>(descriptor);
-    const auto allowed = allowedUser();
     // Reading precedes impersonation: Windows impersonates the last message's
     // authenticated token, not a claimed process ID supplied by the client.
     if (!ImpersonateNamedPipeClient(pipe))
         return false;
     Handle token;
-    bool accepted = false;
+    bool known = false;
+    BOOL administrator = FALSE;
+    DWORD session = 0, logon = 0;
     if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token.value)) {
-        const auto sid = tokenSid(token.value);
+        account = tokenSid(token.value);
         PSID admins = nullptr;
-        BOOL administrator = FALSE;
         if (ConvertStringSidToSidW(L"S-1-5-32-544", &admins)) {
             CheckTokenMembership(token.value, admins, &administrator);
             LocalFree(admins);
         }
         TOKEN_STATISTICS statistics{};
-        DWORD bytes = sizeof(statistics);
-        if ((sid == allowed || sid == "S-1-5-18" || administrator)
-            && GetTokenInformation(token.value, TokenStatistics, &statistics, bytes, &bytes)) {
-            PSECURITY_LOGON_SESSION_DATA session = nullptr;
-            if (LsaGetLogonSessionData(&statistics.AuthenticationId, &session) == 0 && session) {
-                // Reject network/SMB and delegated-credential logons. Local
-                // scheduled tasks of the designated account have the same
-                // authority as that account's GUI, which intentionally can OFF.
-                accepted = session->LogonType == Interactive || session->LogonType == RemoteInteractive
-                    || session->LogonType == CachedInteractive || session->LogonType == Batch
-                    || ((sid == "S-1-5-18" || administrator) && session->LogonType == Service);
-                LsaFreeReturnBuffer(session);
+        DWORD bytes = 0;
+        if (!account.isEmpty() && GetTokenInformation(token.value, TokenStatistics, &statistics, sizeof(statistics), &bytes)
+            && GetTokenInformation(token.value, TokenSessionId, &session, sizeof(session), &bytes)) {
+            PSECURITY_LOGON_SESSION_DATA data = nullptr;
+            if (LsaGetLogonSessionData(&statistics.AuthenticationId, &data) == 0 && data) {
+                logon = data->LogonType;
+                known = true;
+                LsaFreeReturnBuffer(data);
             }
         }
     }
     if (!RevertToSelf())
         TerminateProcess(GetCurrentProcess(), ERROR_ACCESS_DENIED);
-    return accepted;
+    return known && users.admitsToken(account, administrator, int(logon), session);
 }
 
 // QLocalServer can only choose between "the service account alone" and
@@ -319,17 +456,9 @@ bool WindowsSystemService::trustedClient(qintptr descriptor)
 // should not be open to accounts that will be refused anyway. The descriptor of
 // a named pipe belongs to the pipe, not to one instance, so setting it once
 // right after the first instance exists covers the instances created later.
-bool WindowsSystemService::restrictControlPipe(const QString& name, QString& error)
+bool WindowsSystemService::restrictControlPipe(const QString& name, const ServiceUsers& users, QString& error)
 {
-    const auto user = allowedUser();
-    static const QRegularExpression sidText(QStringLiteral("\\AS-1-[0-9]{1,3}(-[0-9]{1,10}){1,14}\\z"));
-    if (!sidText.match(user).hasMatch()) { error = "No designated desktop account for the control pipe"; return false; }
-    // FILE_GENERIC_READ | FILE_GENERIC_WRITE: what a client asking for read and
-    // write access is checked against. No right to change the access list, to
-    // take ownership or to delete. (Generic write on a pipe includes creating
-    // instances; the interface therefore also verifies which process serves the
-    // pipe before it talks to it — trustedServer.)
-    const auto sddl = QStringLiteral("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019f;;;%1)").arg(user);
+    const auto sddl = users.pipeAccess();
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(reinterpret_cast<LPCWSTR>(sddl.utf16()),
             SDDL_REVISION_1, &descriptor, nullptr)) {
@@ -394,17 +523,21 @@ int WindowsSystemService::dispatch(const std::function<int()>& run)
     const auto log = QDir(directory()).filePath("service.log");
     if (QFile::exists(log) && !trustedFile(log))
         return 1;
-    if (QFile(log).size() > 1024 * 1024) {
-        const auto previous = log + ".previous";
+    if (QFile(log).size() > ServiceLog::limit) {
+        const auto previous = ServiceLog::previous(log);
         if (QFile::exists(previous) && !trustedFile(previous))
             return 1;
         QFile::remove(previous);
-        if (!QFile::rename(log, previous))
-            return 1;
+        // Somebody may have it open. A log that is too long keeps nobody from
+        // a VPN, a service that does not start does.
+        QFile::rename(log, previous);
     }
     if (!_wfreopen(QDir::toNativeSeparators(log).toStdWString().c_str(), L"a", stderr))
         return 1;
+    // A child that outlives the service must not keep the file from being removed.
+    SetHandleInformation(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))), HANDLE_FLAG_INHERIT, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
+    ServiceLog::follow(log, nullptr);
     hardenLibrarySearch();
     serviceLoop = run;
     SERVICE_TABLE_ENTRYW table[]{ { const_cast<LPWSTR>(name), serviceMain }, { nullptr, nullptr } };
@@ -425,8 +558,27 @@ int WindowsSystemService::stop()
     if (service)
         CloseServiceHandle(service);
     CloseServiceHandle(manager);
+    // Or an update could not replace its files.
+    if (ok)
+        endIkev2();
     // Persistent filters and the user's saved ON/OFF intent are retained.
     return ok ? 0 : 1;
+}
+
+bool WindowsSystemService::restart()
+{
+    SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!manager)
+        return false;
+    SC_HANDLE service = OpenServiceW(manager, name, SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
+    const bool stopped = service && stopService(service);
+    if (stopped)
+        endIkev2(); // the old one still holds its tunnel
+    const bool started = stopped && StartServiceW(service, 0, nullptr);
+    if (service)
+        CloseServiceHandle(service);
+    CloseServiceHandle(manager);
+    return started;
 }
 
 int WindowsSystemService::checkInterfaceClosed()
@@ -544,15 +696,11 @@ int WindowsSystemService::install()
         std::fprintf(stderr, "%s\n", qPrintable(error));
         return 1;
     }
-    const auto existing = allowedUser();
-    const auto sid = existing.isEmpty() ? desktopSid() : existing;
-    if (sid.isEmpty())
-        return 1;
-    QSaveFile file(QDir(directory()).filePath("service.json"));
-    const auto json = QJsonDocument(QJsonObject{ { "schema", 1 }, { "userSid", sid } }).toJson();
-    if (!file.open(QIODevice::WriteOnly) || file.write(json) != json.size() || !file.commit())
-        return 1;
-    if (!protectFile(file.fileName(), error)) {
+    ServiceUsers before;
+    QJsonObject fields;
+    const bool known = ServiceUsers::read(ServiceUsers::file(), before, &fields);
+    const auto users = ServiceUsers::installed(known ? std::optional(before) : std::nullopt, ServiceUsers::personHere());
+    if (!users.write(ServiceUsers::file(), fields, error)) {
         std::fprintf(stderr, "%s\n", qPrintable(error));
         return 1;
     }
@@ -596,27 +744,37 @@ int WindowsSystemService::recover()
     const bool storage = protectDirectory(error);
     if (!storage)
         std::fprintf(stderr, "Recovery storage: %s\n", qPrintable(error));
+    // Without the note the service would close the network again at once.
+    const bool suspended = suspendOfficeMode(error);
+    if (!suspended)
+        std::fprintf(stderr, "Blocking outside the office could not be paused, so the service is not started again: %s\n", qPrintable(error));
+    // The network first: nothing that hangs may stand before it. OFF is saved
+    // with it, so a service that is started meanwhile does not load the block.
+    NetworkGuard guard({}, QDir(directory()).filePath("state.json"));
+    // A service that is alive keeps the permits of its session until it is
+    // stopped, so this one is not judged.
+    guard.disable(error);
     SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     SC_HANDLE service = manager ? OpenServiceW(manager, name, SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_START) : nullptr;
     SERVICE_STATUS state{};
     const bool restart = service && QueryServiceStatus(service, &state) && state.dwCurrentState != SERVICE_STOPPED;
-    if (service && !stopService(service)) {
-        CloseServiceHandle(service);
-        CloseServiceHandle(manager);
-        return 1;
-    }
-    NetworkGuard guard({}, QDir(directory()).filePath("state.json"));
+    const bool stopped = !service || endService(service);
+    if (!stopped)
+        std::fprintf(stderr, "The service could not be stopped. If the network closes again, restart the computer.\n");
+    // Once more: until now a service that was alive could put its filters back.
     const bool ok = guard.disable(error) && guard.verify(error);
     if (!ok)
         std::fprintf(stderr, "Recovery failed: %s\n", qPrintable(error));
+    endIkev2();
+    cleanUpAfterIkev2();
     if (service) {
-        if (restart)
+        if (restart && suspended && stopped)
             StartServiceW(service, 0, nullptr);
         CloseServiceHandle(service);
     }
     if (manager)
         CloseServiceHandle(manager);
-    return ok && storage ? 0 : 1;
+    return ok && storage && suspended && stopped ? 0 : 1;
 }
 
 int WindowsSystemService::uninstall()
@@ -629,10 +787,20 @@ int WindowsSystemService::uninstall()
     SC_HANDLE service = OpenServiceW(manager, name, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
     bool ok = true;
     if (service) {
-        ok = stopService(service) && recover() == 0 && DeleteService(service);
+        // The filters go even if the service cannot be ended.
+        const bool ended = endService(service);
+        ok = recover() == 0 && ended && DeleteService(service);
         CloseServiceHandle(service);
     } else
         ok = GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
     CloseServiceHandle(manager);
-    return ok && recover() == 0 ? 0 : 1;
+    if (!ok || recover() != 0)
+        return 1;
+    // What the mode "block outside the office" has written down, the networks
+    // whose printers were allowed, and how far the log was sent. The office.json
+    // lies next to the program and goes with it.
+    for (const auto file : { "office-state.json", "office-confirmed.json", "office-journal.jsonl", "office-journal.1.jsonl", "office-suspended",
+             "local-networks.json", "log-upload.json" })
+        QFile::remove(QDir(directory()).filePath(file));
+    return 0;
 }

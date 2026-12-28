@@ -19,8 +19,11 @@
 
 #pragma once
 
+#include "ConnectionWay.h"
 #include "common.h"
 #include "OcSettings.h"
+#include "OfficeView.h"
+#include "SupportReport.h"
 
 #include <QCoreApplication>
 #include <QFutureWatcher>
@@ -51,9 +54,13 @@ class LogDialog;
 class QStateMachine;
 class NetworkGuard;
 class NetworkClient;
+class OfficeOpenDialog;
+class OutsidePanel;
+class PortalCard;
 class TrayPanel;
 class QDialog;
 class QModelIndex;
+class QPushButton;
 
 namespace Ui {
 class MainWindow;
@@ -92,13 +99,23 @@ public:
     // "unreachable", "starting", "confirm", "empty", "panel", "panel-off",
     // "panel-connecting", "panel-blocked", "panel-confirm", "panel-error",
     // "panel-unreachable", "server", "server-password", "password",
-    // "password-forgotten", "preferences", "diagnostics". `step`
+    // "password-forgotten", "preferences", "diagnostics", "report". `step`
     // (1..4) picks the step shown by "connecting"; `errorText` replaces the
     // sample message of the error views (the service's English text), and
     // `errorDetail` is the detail the service sends along with it.
     QWidget* previewView(const QString& name, int step = 2, const QString& errorText = {},
         const QString& errorDetail = {});
     static QStringList previewViews();
+    // The views of the block outside the office: "office-inside",
+    // "office-outside", "office-other-connection", "office-second-connection",
+    // "office-opened", "office-offline", "office-checking", "office-connected",
+    // "office-waiting", "office-locked", "office-confirm", "office-tray",
+    // "office-tray-inside", "office-tray-opened", "office-panel",
+    // "office-panel-connection", "office-panel-ending", "office-panel-intro",
+    // "office-portal", "office-portal-page", "office-portal-done", "office-panel-portal",
+    // "office-panel-portal-done", "office-open-dialog", "office-journal", "office-settings",
+    // "office-network", "office-devices" (the page "Local network").
+    static QStringList officePreviewViews();
     // The text shown for a message of the service, in the chosen language.
     static QString serviceErrorText(const QString& error);
     // The text for a code the service attaches to a message (1.3.3 and later);
@@ -116,8 +133,11 @@ public:
     // What removes the block when the application cannot: for the Terminal
     // (macOS) or an administrator command prompt (Windows).
     static QString recoveryCommand();
-    // True when the application should start with only its tray icon.
-    bool startsHidden() const;
+    // True when the application should start with only its tray icon: at
+    // sign-in, if the settings say so, and whenever the start asked for the
+    // icon alone (a silent update). Started by a person, it always opens its
+    // window; without a tray icon there is always a window.
+    bool startsHidden(bool atSignIn, bool iconOnly = false) const;
     void killSwitchError(const QString& error);
     void connectionError(const QString& error);
 
@@ -174,6 +194,7 @@ private slots:
 
 private:
     friend class KillSwitchUiTest;
+    friend class OfficeUiTest;
     void initializeNetworkClient(NetworkClient* client);
     void applyServiceStatus(const QJsonObject& status);
     void updateServiceIndicator();
@@ -235,7 +256,8 @@ private:
     void updateStatusHeader();
     void syncTrayPanel();
     // What the large button and the title show.
-    enum class Hero { Off, Connecting, Connected, Disconnecting, Blocked, Unknown };
+    enum class Hero { Off, Connecting, Connected, Disconnecting, Blocked, Unknown,
+        Office, Opened, Offline, Checking }; // only with the mode "outside the office"
     Hero hero() const;
     // The kill switch is on and no VPN tunnel is up: nothing passes.
     bool blockedNow() const;
@@ -246,13 +268,21 @@ private:
     QString panelSubtitle() const;
     void setKillSwitchStatus(const QString& text, bool problem);
     void updateDetails();
+    void showAssigned();
+    void clearAssigned();
+    void tellAboutTheLoss();
+    // How the connection is made: the choice at rest, what was taken during a session.
+    void updateConnectionType();
+    void fillTypeMenu(QMenu* menu, const QString& server);
     // False when the user decided not to quit after all.
     bool confirmQuitWhileBlocked();
     // Sends the command. toggleKillSwitch() may first ask the user to confirm.
     void requestKillSwitch(bool enabled);
+    // The service did not carry a command out: said until the next one.
+    void commandRefused(const QString& error);
     QString selectedGateway() const;
     bool killSwitchNeedsConfirmation(QString* reason = nullptr) const;
-    void askKillSwitchConfirmation(const QString& reason);
+    void askKillSwitchConfirmation(const QString& reason, const QString& mode = {});
     void closeKillSwitchConfirmation();
     // Starts and stops everything that moves or ticks, depending on whether
     // anyone can see it.
@@ -263,6 +293,37 @@ private:
     void setActionText(const QString& text);
     void showVpnError(const QString& text);
     void updateNotice();
+    // ---- The block outside the office ----
+    // The service decides by the network it is in; here is only what a person
+    // sees and does. Without "office" in the status all of this stays at rest.
+    void readOfficeStatus(const QJsonObject& status);
+    // What follows from a new state: whatever waited for it goes on or ends.
+    void followOffice();
+    QString officeLine(bool connected) const;
+    void syncOfficeChoice();
+    void chooseMode(const QString& mode);
+    void requestMode(const QString& mode);
+    bool confirmationSettled(bool busy) const;
+    // The button that ends the block: what it does depends on the mode.
+    enum class Leave { TurnOff, OpenForAWhile, CloseAgain };
+    Leave leaveAction() const;
+    void leaveBlock();
+    bool mayOpenByHand() const;
+    void openWithoutVpn();
+    void sendOpening(const QString& reason, int minutes);
+    // The login page of a Wi-Fi: opens for it, and connects once it is done.
+    void openForLogin();
+    void connectFromOutside();
+    void giveUpRecovery();
+    bool inFront() const;
+    void rememberExplained(const QString& arrival);
+    void updateOutsidePanel();
+    OutsidePanel* outsidePanel();      // made when it is needed for the first time
+    void showOfficeJournal(QWidget* parent);
+    void makeReport(QWidget* parent);
+    void placeReportLink();
+    void askLocalNetwork(const QJsonObject& params);
+    QWidget* officePreview(const QString& name);
     void updateServerList();
     void syncServerSelection();
     void refreshServerHosts();
@@ -312,6 +373,8 @@ private:
     QTimer* m_panelTimer = nullptr;
     QAction* m_openWindowAction = nullptr;
     QPointer<QDialog> m_diagnostics;
+    QPushButton* m_reportLink = nullptr;
+    SupportReport::Memory m_reportMemory;
     int m_shownStatus = STATUS_DISCONNECTED;
     // Reconnection after a drop (sleep, another network, a failure).
     QTimer* m_reconnectTimer = nullptr;
@@ -350,11 +413,18 @@ private:
     // The service has stopped answering and has not answered since.
     bool m_serviceLost = false;
     bool m_serviceLostLong = false;    // ...for long enough to explain it in full
+    bool m_keptOut = false;            // ...because it obeys another account only
     QTimer* m_serviceLostTimer = nullptr;
     // Optional fields of the status (1.3.3 and later); empty or -1 when absent.
     QString m_firewallNotice, m_gatewayHost, m_phase;
     int m_gatewayPinned = -1;
     int m_attempt = 0, m_attempts = 0;
+    ConnectionWay::State m_way;
+    bool m_otherAccount = false; // the VPN is that of another account of this computer
+    bool m_linkLost = false; // connected, and the gateway does not answer at the moment
+    bool m_noData = false;   // connected, and nothing comes through the tunnel
+    qint64 m_lostAt = 0; // since when; -1: the person was told
+    bool m_questionWhileLost = false;
     bool m_firewallErrorLive = false;
     // An error the user's own firewall command produced stays on screen until
     // the next firewall command or a successful connection, whatever later
@@ -377,6 +447,28 @@ private:
     int m_lastWidth = 0;
     bool m_previewStarting = false;    // preview of "the service has not answered yet"
     int m_trayIconKind = 0;            // 0 not connected, 1 connected, 2 blocked (a lock in the corner)
+
+    OfficeView::State m_office;        // as the service said it last
+    OfficeView::State m_officeShown;   // on screen: a short check of the network keeps what was there
+    QTimer* m_checkTimer = nullptr;    // until a check has gone on for three seconds
+    bool m_checkingLong = false;
+    QString m_wantedMode;              // sent to the service, not yet confirmed by it
+    int m_modeSerial = 0;              // tells the answer to the last choice from an earlier one
+    bool m_modeAnswered = false;
+    QString m_confirmMode;             // what is being asked about; empty: the switch, as before
+    QString m_hintedGateway;           // told to the service without a command of the user
+    QPointer<OfficeOpenDialog> m_openDialog;
+    bool m_dropHeld = false;           // a session ended while nobody knew which network this is
+    QString m_heldError;               // ...and what was said about it
+    OutsidePanel* m_outsidePanel = nullptr;
+    QString m_outsideTopic;            // what the small panel on the screen is about
+    QString m_outsideClosed;           // the topic the user has closed it on
+    qint64 m_outsideClosedAt = 0;      // ...and when
+    PortalCard* m_portalCard = nullptr;
+    QString m_portalTold;              // what the small panel has said about a login page
+    QString m_explainedArrival;        // the closed network it was shown for last, also by an earlier run
+    bool m_introDone = false;
+    QAction* m_openWithoutVpnAction = nullptr;
     // Clicks on the icon next to the clock: two in a row are a double click,
     // whether the system reports them as one or not.
     qint64 m_trayClickAt = 0;          // the last single click

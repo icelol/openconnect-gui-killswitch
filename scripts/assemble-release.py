@@ -41,6 +41,7 @@ else:
                 'OpenConnect-GUI-KillSwitch-arm64-v' + version + '.dmg']
     sources = ['openconnect-gui-killswitch-v' + version + '-source.zip',
                'openconnect-9.21-ocgui-v' + version + '-source.tar.gz',
+               'strongswan-6.2.0-ocgui-v' + version + '-source.tar.gz',
                'windows-dependency-sources-v' + version + '.tar.gz',
                'macos-dependency-sources-v' + version + '.tar.gz']
     reports = ['windows-verification.json', 'MACOS-VERIFICATION.json',

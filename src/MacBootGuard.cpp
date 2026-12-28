@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "MacBootGuard.h"
+#include "DiskLimits.h"
 #include "NetworkGuard.h"
 #include "MacPfStates.h"
 #include "MacPreferencesMigration.h"
+#include "OfficeMode.h"
 #include <QCoreApplication>
 #include <QFile>
+#include <QFileInfo>
 #include <QHostInfo>
 #include <QNetworkInterface>
 #include <QProcess>
@@ -91,6 +94,10 @@ int runBootProtection(int argc, char** argv)
     err << "Boot protection requires macOS\n";
     return 1;
 #else
+    // launchd adds what is printed here to two files at every start of the
+    // computer, and every ten seconds for as long as the early start fails.
+    Disk::keepEnd(STDOUT_FILENO, Disk::bootLogFile(), Disk::bootLog);
+    Disk::keepEnd(STDERR_FILENO, Disk::bootErrorFile(), Disk::bootLog);
     if (::geteuid() != 0) {
         err << "Administrator access is required for boot protection\n";
         return 1;
@@ -128,7 +135,11 @@ int runBootProtection(int argc, char** argv)
             return 1;
         bool valid;
         const auto uid = QString::fromUtf8(console.readAllStandardOutput()).trimmed().toUInt(&valid);
-        if (!valid || uid < 500 || ::setreuid(uid, 0) != 0)
+        if (valid && uid < 500) { // installed over the network, nobody has signed in yet
+            out << "PASS: protected settings can be written; nobody is signed in\n";
+            return 0;
+        }
+        if (!valid || ::setreuid(uid, 0) != 0)
             return 1;
         const bool saved = NetworkGuard::writeBootPolicy(path, test, true, error)
             && NetworkGuard::writeBootPolicy(path, test, false, error);
@@ -206,6 +217,9 @@ int runBootProtection(int argc, char** argv)
     }
     NetworkGuard guard({}, "/var/run/openconnect-gui-killswitch/state.json", bootProtectionPath());
     guard.setLog([&out](const QString& line) { out << line << '\n'; });
+    // The office is open in a saved block as well: an update must not be felt
+    // there, not even until the service runs again.
+    if (!guard.setAccess(OfficeMode::savedAccess(QFileInfo(bootProtectionPath()).path()), error)) out << error << '\n';
     return restoreSavedProtection(guard, arguments.contains("--installer"), policy.host, out, err);
 #endif
 }

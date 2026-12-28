@@ -14,9 +14,11 @@
 #include <atomic>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <gnutls/crypto.h>
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
+#include <mutex>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -31,6 +33,8 @@ public:
         Status403,
         Status500,
         Drop,      // the connection is closed without an answer
+        AskMore,   // another question, that only a person can answer
+        LetIn,     // a session, and a tunnel for it
     };
 
     explicit FakeLoginGateway(Answer answer) : m_answer(answer) { }
@@ -63,6 +67,32 @@ public:
     QString authorityFile() const { return m_directory.filePath("authority.pem"); }
     // How many requests carried a password.
     int passwordsReceived() const { return m_passwords.load(); }
+    // How many connections there were at all.
+    int visits() const { return m_visits.load(); }
+    // Whether the last request with a password carried this one.
+    bool heard(const QString& password)
+    {
+        const std::lock_guard lock(m_mutex);
+        return m_lastLogin.contains('>' + password.toUtf8() + '<') || m_lastLogin.contains('=' + password.toUtf8().toPercentEncoding());
+    }
+    // From now on; what is asked for the tunnel is told in the thread of the server.
+    void change(Answer answer) { m_answer = answer; }
+    int tunnels() const { return m_tunnels.load(); }
+    void whenAskedForATunnel(std::function<void()> tell) { m_tell = std::move(tell); }
+    // Its own certificate and key, for another service at the same address.
+    bool writeCertificate(const QString& certificate, const QString& key) const
+    {
+        gnutls_datum_t pem[2] { { nullptr, 0 }, { nullptr, 0 } };
+        const bool made = !gnutls_x509_crt_export2(m_leaf, GNUTLS_X509_FMT_PEM, &pem[0])
+            && !gnutls_x509_privkey_export2(m_leafKey, GNUTLS_X509_FMT_PEM, &pem[1]);
+        bool written = made;
+        for (int i = 0; i < 2; ++i) {
+            QFile file(i ? key : certificate);
+            written = written && file.open(QIODevice::WriteOnly) && file.write(reinterpret_cast<const char*>(pem[i].data), pem[i].size) == qint64(pem[i].size);
+            gnutls_free(pem[i].data);
+        }
+        return written;
+    }
 
 private:
     bool fail(const char* what, int code = 0)
@@ -155,6 +185,7 @@ private:
             if (::poll(&waiting, 1, 50) <= 0) continue;
             const int fd = ::accept(m_listener, nullptr, nullptr);
             if (fd < 0) continue;
+            ++m_visits;
             const int on = 1;
             ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
             const timeval limit { 5, 0 }; // a client that says nothing cannot hold the test
@@ -175,30 +206,31 @@ private:
     }
 
     // One request with its body; false when the client went away.
-    bool request(gnutls_session_t session, QByteArray& body)
+    bool request(gnutls_session_t session, QByteArray& head, QByteArray& body)
     {
         QByteArray data;
         char buffer[4096];
-        qsizetype head = -1, length = 0;
+        qsizetype end = -1, length = 0;
         for (;;) {
-            if (head < 0 && (head = data.indexOf("\r\n\r\n")) >= 0) {
-                for (const auto& line : data.left(head).split('\n'))
+            if (end < 0 && (end = data.indexOf("\r\n\r\n")) >= 0) {
+                head = data.left(end);
+                for (const auto& line : head.split('\n'))
                     if (line.toLower().startsWith("content-length:")) length = line.mid(15).trimmed().toLongLong();
             }
-            if (head >= 0 && data.size() >= head + 4 + length) break;
+            if (end >= 0 && data.size() >= end + 4 + length) break;
             if (m_stop || data.size() > 1024 * 1024) return false;
             const auto got = gnutls_record_recv(session, buffer, sizeof(buffer));
             if (got == GNUTLS_E_INTERRUPTED) continue;
             if (got <= 0) return false;
             data.append(buffer, got);
         }
-        body = data.mid(head + 4, length);
+        body = data.mid(end + 4, length);
         return true;
     }
 
-    static void answer(gnutls_session_t session, int status, const char* reason, const QByteArray& body)
+    static void answer(gnutls_session_t session, int status, const char* reason, const QByteArray& body, const QByteArray& more = {})
     {
-        QByteArray out = "HTTP/1.1 " + QByteArray::number(status) + ' ' + reason + "\r\n";
+        QByteArray out = "HTTP/1.1 " + QByteArray::number(status) + ' ' + reason + "\r\n" + more;
         if (!body.isEmpty()) out += "Content-Type: text/xml\r\n";
         out += "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body;
         qsizetype sent = 0;
@@ -220,23 +252,46 @@ private:
             "<input type=\"text\" name=\"username\" label=\"Username:\" />\n"
             "<input type=\"password\" name=\"password\" label=\"Password:\" />\n"
             "</form></auth></config-auth>";
-        QByteArray body;
-        while (request(session, body)) {
+        static const QByteArray more =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<config-auth client=\"vpn\" type=\"auth-request\">\n"
+            "<auth id=\"main\"><message>One more thing.</message>\n"
+            "<form method=\"post\" action=\"/auth\">\n"
+            "<input type=\"password\" name=\"secondary_password\" label=\"Code:\" />\n"
+            "</form></auth></config-auth>";
+        static const QByteArray welcome =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<config-auth client=\"vpn\" type=\"complete\"><auth id=\"success\"><message>Welcome</message></auth></config-auth>";
+        QByteArray head, body;
+        while (request(session, head, body)) {
+            if (head.startsWith("CONNECT ")) {
+                ++m_tunnels;
+                if (m_tell) m_tell();
+                answer(session, 200, "CONNECTED", {}, "X-CSTP-Version: 1\r\nX-CSTP-Address: 10.30.0.9\r\n"
+                    "X-CSTP-Netmask: 255.255.255.255\r\nX-CSTP-MTU: 1400\r\nX-CSTP-DPD: 30\r\nX-CSTP-Keepalive: 30\r\n");
+                continue;
+            }
             if (!body.contains("<password>") && !body.contains("password=")) {
                 answer(session, 200, "OK", form);
                 continue;
             }
+            { const std::lock_guard lock(m_mutex); m_lastLogin = body; }
             ++m_passwords;
-            switch (m_answer) {
+            switch (m_answer.load()) {
             case Answer::Status401: answer(session, 401, "Unauthorized", {}); break;
             case Answer::Status403: answer(session, 403, "Forbidden", "no"); break;
             case Answer::Status500: answer(session, 500, "Internal Server Error", "oops"); break;
             case Answer::Drop: return;
+            case Answer::AskMore: answer(session, 200, "OK", more); break;
+            case Answer::LetIn: answer(session, 200, "OK", welcome, "Set-Cookie: webvpn=0123456789abcdef; Secure\r\n"); break;
             }
         }
     }
 
-    const Answer m_answer;
+    std::atomic<Answer> m_answer;
+    std::function<void()> m_tell;
+    std::mutex m_mutex;
+    QByteArray m_lastLogin; // guarded by m_mutex
     QTemporaryDir m_directory;
     QString m_error;
     gnutls_x509_privkey_t m_authorityKey = nullptr, m_leafKey = nullptr;
@@ -245,6 +300,6 @@ private:
     int m_listener = -1;
     quint16 m_port = 0;
     std::atomic<bool> m_stop { false };
-    std::atomic<int> m_passwords { 0 };
+    std::atomic<int> m_passwords { 0 }, m_visits { 0 }, m_tunnels { 0 };
     std::thread m_thread;
 };

@@ -18,6 +18,7 @@
  */
 
 #include "vpninfo.h"
+#include "LocalNetwork.h"
 #include "VpnOptions.h"
 #include "VpnTunnelParameters.h"
 #include "NetworkGuard.h"
@@ -50,7 +51,21 @@ static int kill_switch_resolve(void* privdata, const char* node, const char* ser
     const struct addrinfo* hints, struct addrinfo** result)
 {
     auto vpn = static_cast<VpnInfo*>(privdata);
+    if (!vpn->pastAddress.isEmpty() && vpn->mUrl.host().compare(QString::fromUtf8(node ? node : ""), Qt::CaseInsensitive) == 0)
+        return NetworkGuard::resolvePinned(vpn->mUrl.host(), {vpn->pastAddress}, node, service, hints, result);
     return vpn->killSwitch->resolve(node, service, hints, result);
+}
+
+// A socket before its first packet.
+static void protect_socket(void* privdata, int fd)
+{
+    auto vpn = static_cast<VpnInfo*>(privdata);
+#ifdef _WIN32
+    const auto socket = qintptr(unsigned(fd));
+#else
+    const auto socket = qintptr(fd);
+#endif
+    if (vpn->goPast && !vpn->goPast(socket)) vpn->recordProgress(PRG_ERR, QStringLiteral("The connection could not be led past the tunnel."));
 }
 
 static void stats_vfn(void* privdata, const struct oc_stats* stats)
@@ -387,6 +402,12 @@ static QByteArray native_path(const QString& path) {
     return QDir::toNativeSeparators(path).toUtf8();
 }
 
+static void reconnected_vfn(void* privdata)
+{
+    VpnInfo* vpn = static_cast<VpnInfo*>(privdata);
+    if (vpn->callbacks) vpn->callbacks->reconnected();
+}
+
 static void setup_tun_vfn(void* privdata)
 {
     VpnInfo* vpn = static_cast<VpnInfo*>(privdata);
@@ -523,6 +544,8 @@ void VpnInfo::initialize(QString name, StoredServer* ss, MainWindow* m, VpnCallb
     openconnect_set_protocol(vpninfo, ss->get_protocol_name().toUtf8().data());
 
     openconnect_set_setup_tun_handler(vpninfo, setup_tun_vfn);
+    openconnect_set_reconnected_handler(vpninfo, reconnected_vfn);
+    openconnect_set_protect_socket_handler(vpninfo, protect_socket);
 }
 
 bool VpnInfo::applyOptions()
@@ -634,7 +657,9 @@ int VpnInfo::connect()
             notifyFirewallError(last_err);
             return -1;
         }
-        if (!killSwitch->prepareConnection(mUrl, last_err, &last_err_code)) {
+        // Beside a tunnel that stands the rules are there already, and to load
+        // them anew would take away what that one needs to come back.
+        if (pastAddress.isEmpty() && !killSwitch->prepareConnection(mUrl, last_err, &last_err_code)) {
             killSwitchFailed = true;
             // Internal to the guard and the service, not a code for clients.
             if (last_err_code == QLatin1String("verification")) last_err_code.clear();
@@ -646,7 +671,7 @@ int VpnInfo::connect()
                 notifyFirewallError(last_err);
             return -1;
         }
-        if (callbacks) callbacks->gatewayPrepared();
+        if (callbacks && pastAddress.isEmpty()) callbacks->gatewayPrepared();
         // Keep Host/SNI/certificate validation on the original DNS name, while
         // making connection attempts exclusively to the pre-arm IP allowlist.
         openconnect_override_getaddrinfo(vpninfo, kill_switch_resolve);
@@ -821,6 +846,7 @@ void VpnInfo::noteKillSwitchPeer()
     auto host = name ? QString::fromUtf8(name) : mUrl.host();
     if (host.startsWith('[') && host.endsWith(']')) host = host.mid(1, host.size() - 2); // IPv6 literal
     killSwitch->noteSessionPeer(host, quint16(openconnect_get_port(vpninfo)), QString::fromUtf8(info->gateway_addr));
+    if (callbacks) callbacks->peer(QString::fromUtf8(info->gateway_addr));
 }
 
 bool VpnInfo::attachKillSwitchTunnel()
@@ -836,6 +862,15 @@ bool VpnInfo::attachKillSwitchTunnel()
             info->addr6 ? QString::fromUtf8(info->addr6) : QString(), last_err))
         return false;
     notifyFirewallError({});
+    if (callbacks) {
+        // The range of its own address is routed into the tunnel like the others.
+        QStringList networks;
+        if (info->addr && info->netmask) networks << QString::fromLatin1(info->addr) + QLatin1Char('/') + QString::fromLatin1(info->netmask);
+        for (auto route = info->split_includes; route && networks.size() <= Office::mostVpnNetworks; route = route->next)
+            networks << QString::fromLatin1(route->route);
+        callbacks->tunnelNetworks(networks);
+        callbacks->tunnelReady(QString::fromUtf8(name));
+    }
     return true;
 }
 

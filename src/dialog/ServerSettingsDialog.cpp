@@ -3,9 +3,11 @@
 
 #include "Appearance.h"
 #include "Lang.h"
+#include "NewProfileDialog.h"
 #include "SavedPassword.h"
 #include "SettingRow.h"
 #include "VpnOptions.h"
+#include "ConnectionWay.h"
 #include "VpnProtocolModel.h"
 
 #include <OcSettings.h>
@@ -92,15 +94,17 @@ ServerSettingsDialog::ServerSettingsDialog(const QString& server, QWidget* paren
         t("The address of the VPN server from your administrator. A port and a group can be added like this: vpn.example.com:8443/group.",
           "Адрес VPN-сервера, который дал администратор. Порт и группу можно указать так: vpn.example.com:8443/group."),
         m_gateway, true));
+    if (server.isEmpty())
+        connect(m_gateway, &QLineEdit::textChanged, this, [this](const QString& text) { m_name->setPlaceholderText(NewProfileDialog::suggestedName(text)); });
 
     m_protocol = new QComboBox(this);
     m_protocol->setObjectName("protocolComboBox");
     auto model = new VpnProtocolModel(this);
     m_protocol->setModel(model);
-    m_protocol->setCurrentIndex(model->findIndex(m_profile.get_protocol_name()));
-    basics->addWidget(SettingRow::create(t("VPN type", "Тип VPN"),
-        t("The equipment your organisation uses. If you do not know, keep Cisco AnyConnect.",
-          "Какое оборудование стоит в вашей организации. Если не знаете — оставьте Cisco AnyConnect."),
+    m_protocol->setCurrentIndex(model->findIndex(server.isEmpty() ? QStringLiteral("auto") : m_profile.get_protocol_name()));
+    basics->addWidget(SettingRow::create(t("Connection type", "Тип подключения"),
+        t("Automatic: IKEv2 first, and when it does not get through, OpenConnect. Choose another type only if the administrator named it.",
+          "Автоматически: сначала IKEv2, а если он не проходит — OpenConnect. Другой тип выбирайте, только если его назвал администратор."),
         m_protocol, true));
 
     m_username = new QLineEdit(this);
@@ -138,10 +142,11 @@ ServerSettingsDialog::ServerSettingsDialog(const QString& server, QWidget* paren
     m_group->setObjectName("groupnameEdit");
     m_group->setMaxLength(1024);
     m_group->setText(m_profile.get_groupname());
-    basics->addWidget(SettingRow::create(t("Group", "Группа"),
+    m_openConnectRows << SettingRow::create(t("Group", "Группа"),
         t("If the server offers a choice of group at sign-in, this one is chosen for you. Leave empty if it does not ask.",
           "Если сервер при входе предлагает выбрать группу, будет выбрана эта. Оставьте пустым, если сервер не спрашивает."),
-        m_group, true));
+        m_group, true);
+    basics->addWidget(m_openConnectRows.last());
 
     m_minimize = new QCheckBox(this);
     m_minimize->setObjectName("minimizeBox");
@@ -153,6 +158,7 @@ ServerSettingsDialog::ServerSettingsDialog(const QString& server, QWidget* paren
 
     // ---- Connection ----------------------------------------------------
     auto connection = addPage(tabs, t("Connection", "Соединение"));
+    m_openConnectPages << tabs->count() - 1;
     connection->addWidget(autoNote(this));
     m_reconnect = seconds(1, 3600, this);
     m_reconnect->setObjectName("reconnectTimeoutSpinBox");
@@ -191,23 +197,26 @@ ServerSettingsDialog::ServerSettingsDialog(const QString& server, QWidget* paren
     m_tls12 = new QCheckBox(this);
     m_tls12->setObjectName("tls12OnlyBox");
     m_tls12->setChecked(m_profile.get_tls12_only());
-    security->addWidget(SettingRow::create(t("Compatibility: TLS 1.2 only", "Совместимость: только TLS 1.2"),
+    m_openConnectRows << SettingRow::create(t("Compatibility: TLS 1.2 only", "Совместимость: только TLS 1.2"),
         t("For servers that hang on the newer TLS 1.3. The server certificate and name are still checked; the outdated TLS 1.0 and 1.1 stay off.",
           "Для серверов, которые зависают на новом TLS 1.3. Сертификат и имя сервера по-прежнему проверяются; устаревшие TLS 1.0 и 1.1 остаются выключенными."),
-        m_tls12));
+        m_tls12);
+    security->addWidget(m_openConnectRows.last());
 
     m_legacyAuth = new QCheckBox(this);
     m_legacyAuth->setObjectName("legacyAuthBox");
     m_legacyAuth->setChecked(m_profile.get_legacy_auth());
-    security->addWidget(SettingRow::create(t("Old Cisco sign-in (no XML POST)", "Старый способ входа Cisco (без XML POST)"),
+    m_openConnectRows << SettingRow::create(t("Old Cisco sign-in (no XML POST)", "Старый способ входа Cisco (без XML POST)"),
         t("For servers that do not answer the modern sign-in request. The ordinary login and password form is used; all checks stay on. (openconnect: --no-xmlpost)",
           "Для серверов, которые не отвечают на современный запрос входа. Используется обычная форма логина и пароля; все проверки остаются. (openconnect: --no-xmlpost)"),
-        m_legacyAuth));
+        m_legacyAuth);
+    security->addWidget(m_openConnectRows.last());
     addOptions(security, "security");
     security->addStretch(1);
 
     // ---- What the server is told --------------------------------------
     auto identity = addPage(tabs, t("Client data", "Данные о клиенте"));
+    m_openConnectPages << tabs->count() - 1;
     auto identityNote = new QLabel(t(
         "What this computer tells the server about itself. Change these only when the server requires it.",
         "Что этот компьютер сообщает серверу о себе. Меняйте, только если этого требует сервер."), this);
@@ -219,6 +228,7 @@ ServerSettingsDialog::ServerSettingsDialog(const QString& server, QWidget* paren
 
     // ---- Not available -------------------------------------------------
     auto unavailable = addPage(tabs, t("Not available", "Недоступно"));
+    m_openConnectPages << tabs->count() - 1;
     auto reason = new QLabel(t(
         "The connection is made by a background service with administrator rights, and the internet is blocked outside the VPN. "
         "For that reason some settings of the original OpenConnect are not offered here:",
@@ -270,6 +280,21 @@ ServerSettingsDialog::ServerSettingsDialog(const QString& server, QWidget* paren
     connect(buttons, &QDialogButtonBox::accepted, this, &ServerSettingsDialog::save);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     layout->addWidget(buttons);
+
+    connect(m_protocol, &QComboBox::currentIndexChanged, this, &ServerSettingsDialog::showRowsOfType);
+    showRowsOfType();
+}
+
+// A setting that does nothing for the chosen type of connection is not shown,
+// nor is a page without a setting. What was stored for it stays stored.
+void ServerSettingsDialog::showRowsOfType()
+{
+    const auto type = m_protocol->currentData(ROLE_PROTOCOL_NAME).toString();
+    const bool openConnect = ConnectionWay::usesOpenConnect(type);
+    for (auto row : std::as_const(m_openConnectRows)) row->setVisible(openConnect);
+    for (auto row : std::as_const(m_ikev2Rows)) row->setVisible(ConnectionWay::usesIkev2(type));
+    auto tabs = findChild<QTabWidget*>(QStringLiteral("serverSettingsTabs"));
+    for (const int page : std::as_const(m_openConnectPages)) tabs->setTabVisible(page, openConnect);
 }
 
 QVBoxLayout* ServerSettingsDialog::addPage(QTabWidget* tabs, const QString& title)
@@ -340,9 +365,12 @@ void ServerSettingsDialog::addOptions(QVBoxLayout* page, const char* section)
         }
         control->setObjectName(QStringLiteral("option_") + key);
         m_optionControls.insert(key, control);
-        const auto help = t(option.helpEn, option.helpRu)
-            + QStringLiteral(" (openconnect: ") + QString::fromLatin1(option.cli) + QStringLiteral(")");
-        page->addWidget(SettingRow::create(t(option.titleEn, option.titleRu), help, control, wide, option.caution, this));
+        auto help = t(option.helpEn, option.helpRu);
+        if (option.cli) help += QStringLiteral(" (openconnect: ") + QString::fromLatin1(option.cli) + QStringLiteral(")");
+        auto row = SettingRow::create(t(option.titleEn, option.titleRu), help, control, wide, option.caution, this);
+        if (!VpnOptions::forIkev2(option)) m_openConnectRows << row;
+        if (!VpnOptions::forOpenConnect(option)) m_ikev2Rows << row;
+        page->addWidget(row);
     }
 }
 
@@ -394,8 +422,10 @@ void ServerSettingsDialog::forgetSavedPassword()
 
 void ServerSettingsDialog::save()
 {
-    const auto name = m_name->text().trimmed();
     const auto gateway = m_gateway->text().trimmed();
+    auto name = m_name->text().trimmed();
+    // A new server without a name is called like its address.
+    if (name.isEmpty() && m_originalName.isEmpty()) name = NewProfileDialog::suggestedName(gateway);
     if (gateway.isEmpty()) {
         QMessageBox::information(this, windowTitle(),
             t("Enter the server address, for example vpn.example.com.", "Введите адрес сервера, например vpn.example.com."));

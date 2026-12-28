@@ -22,12 +22,13 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
-            base-devel git curl patch make perl pkgconf ca-certificates
+            base-devel git curl patch make perl bzip2 pkgconf ca-certificates
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-qt6-base
             mingw-w64-ucrt-x86_64-qt6-svg mingw-w64-ucrt-x86_64-qt6-scxml
             mingw-w64-ucrt-x86_64-gnutls mingw-w64-ucrt-x86_64-libxml2
+            mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-stoken mingw-w64-ucrt-x86_64-lz4
             mingw-w64-ucrt-x86_64-spdlog mingw-w64-ucrt-x86_64-nsis
       - uses: actions/cache/restore@v4
@@ -36,7 +37,7 @@ jobs:
           path: |
             build/deps
             build/external
-          key: windows-ucrt64-deps-v1-${{ hashFiles('scripts/build-openconnect.sh', 'patches/*.patch', 'CMake/Includes/ProjectExternals*') }}
+          key: windows-ucrt64-deps-v2-${{ hashFiles('scripts/build-openconnect.sh', 'scripts/build-strongswan.sh', 'patches/*.patch', 'CMake/Includes/ProjectExternals*') }}
       - name: Build and stage native client
         run: sh scripts/build-windows.sh
       - uses: actions/cache/save@v4
@@ -66,9 +67,9 @@ jobs:
             build/Testing/Temporary/LastTest.log
             build/deps/source/openconnect-9.21/config.log
             build/CMakeFiles/CMakeConfigureLog.yaml
-      # One installer per presets/<name>/default-servers.json, with that list
-      # of servers inside (docs/windows.md). They are internal builds and stay
-      # apart from the files of the public release. No presets: nothing to upload.
+      # One installer per presets/<name>/, with the list of servers, the
+      # office.json or both inside (docs/windows.md). They carry somebody's own settings and
+      # stay apart from the files of the release. No presets: nothing to upload.
       - name: Upload installers built with a preset
         if: always()
         uses: actions/upload-artifact@v4

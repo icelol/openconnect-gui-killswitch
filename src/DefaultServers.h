@@ -32,7 +32,9 @@ namespace DefaultServers {
 
 inline QString systemFile()
 {
-#ifdef Q_OS_MACOS
+#if defined(OCGUI_SYSTEM_SERVERS) // the tests: whatever is installed on that computer
+    return QStringLiteral(OCGUI_SYSTEM_SERVERS);
+#elif defined(Q_OS_MACOS)
     return QStringLiteral("/Library/Application Support/OpenConnect-GUI-KillSwitch/default-servers.json");
 #else
     // Next to the program: desktop users can read it, only administrators can change it.
@@ -81,7 +83,11 @@ inline QString import(const QString& path, int* added = nullptr)
         const auto gateway = acceptedGateway(entry.value(QLatin1String("gateway")).toString());
         if (!acceptedName(name) || gateway.isEmpty()) continue;
 
+        const auto wanted = entry.value(QLatin1String("protocol")).toString();
+        static const QRegularExpression protocolName(QStringLiteral("\\A[a-z0-9-]{1,32}\\z"));
+        const auto protocol = protocolName.match(wanted).hasMatch() ? wanted : QStringLiteral("anyconnect");
         const auto marker = QStringLiteral("Provisioned/") + name;
+        const auto givenType = QStringLiteral("ProvisionedType/") + name;
         const auto profile = QStringLiteral("server:") + name + QStringLiteral("/server");
         const auto known = settings.value(marker).toString();
         if (!known.isEmpty()) {
@@ -95,17 +101,23 @@ inline QString import(const QString& path, int* added = nullptr)
                 settings.setValue(profile, gateway);
                 settings.setValue(marker, gateway);
             }
+            // The type of the connection likewise: a server given before there
+            // was IKEv2 learns of it, a type the user has chosen stays. Before
+            // 1.6.0 nothing was noted, and "anyconnect" was all there was.
+            const auto type = settings.value(givenType, QStringLiteral("anyconnect")).toString();
+            if (type != protocol && settings.value(profile).toString() == gateway && StoredServer::protocol_of(name) == type)
+                StoredServer::change_protocol(name, protocol);
+            settings.setValue(givenType, protocol);
             continue;
         }
         settings.setValue(marker, gateway);
+        settings.setValue(givenType, protocol);
         if (settings.contains(profile)) continue; // the user already has a server of this name
 
         StoredServer server;
         server.set_label(name);
         server.set_server_gateway(gateway);
-        const auto protocol = entry.value(QLatin1String("protocol")).toString();
-        static const QRegularExpression protocolName(QStringLiteral("\\A[a-z0-9-]{1,32}\\z"));
-        server.set_protocol_name(protocolName.match(protocol).hasMatch() ? protocol : QStringLiteral("anyconnect"));
+        server.set_protocol_name(protocol);
         server.set_groupname(entry.value(QLatin1String("group")).toString().left(1024));
         server.set_tls12_only(entry.value(QLatin1String("tls12Only")).toBool());
         server.set_legacy_auth(entry.value(QLatin1String("legacyAuth")).toBool());

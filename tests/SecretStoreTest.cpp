@@ -188,7 +188,7 @@ private slots:
     void keyNamesTheGatewayAndTheUser()
     {
         // The host in lower case, whatever the user typed.
-        QCOMPARE(SecretStore::key("MSK.VPN.Example.ORG", 443, "ivan"), QStringLiteral("msk.vpn.example.org\nivan"));
+        QCOMPARE(SecretStore::key("EU.VPN.Example.ORG", 443, "ivan"), QStringLiteral("eu.vpn.example.org\nivan"));
         // The usual port is not part of the name; "no port" is the usual port.
         QCOMPARE(SecretStore::key("vpn.example.org", 443, "ivan"), SecretStore::key("vpn.example.org", 0, "ivan"));
         QCOMPARE(SecretStore::key("vpn.example.org", 443, "ivan"), SecretStore::key("vpn.example.org", -1, "ivan"));
@@ -267,7 +267,7 @@ private slots:
 
     void entryNameIsOneUnambiguousLine()
     {
-        QCOMPARE(SecretStore::entryName(SecretStore::key("MSK.vpn.example.org", 443, "ivan")), QStringLiteral("msk.vpn.example.org/ivan"));
+        QCOMPARE(SecretStore::entryName(SecretStore::key("EU.vpn.example.org", 443, "ivan")), QStringLiteral("eu.vpn.example.org/ivan"));
         QCOMPARE(SecretStore::entryName(SecretStore::key("vpn.example.org", 8443, "CORP\\Ivan")),
             QStringLiteral("vpn.example.org:8443/CORP\\Ivan"));
         QCOMPARE(SecretStore::entryName(SecretStore::key("2001:db8::1", 8443, "ivan")), QStringLiteral("[2001:db8::1]:8443/ivan"));
@@ -511,8 +511,8 @@ private slots:
             QString::fromUtf8("Confirm that it is you to connect to “%1 %2”."));
 
         Lang::setChoice(QStringLiteral("ru"));
-        QCOMPARE(SecretStore::promptSentence(QString::fromUtf8("подключиться к «VPN Москва»")),
-            QString::fromUtf8("Подтвердите, что это вы, чтобы подключиться к «VPN Москва»."));
+        QCOMPARE(SecretStore::promptSentence(QString::fromUtf8("подключиться к «VPN Дом»")),
+            QString::fromUtf8("Подтвердите, что это вы, чтобы подключиться к «VPN Дом»."));
         QCOMPARE(SecretStore::promptSentence(QString()),
             QString::fromUtf8("Подтвердите, что это вы, чтобы использовать сохранённый пароль VPN."));
     }

@@ -1,7 +1,7 @@
 ### Compilation & package preparation
 
 Hints related to command line compilation and package preparation
-on various systems are to be found in [.gitlab-ci.yml](../.gitlab-ci.yml).
+on various systems are to be found in [the workflow for Windows](../.github/workflows/windows.yml) and [the script for macOS](../scripts/build-macos.sh).
 
 In essence what is needed to compile are:
 

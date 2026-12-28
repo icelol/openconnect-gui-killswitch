@@ -17,12 +17,11 @@ and release notes must agree. Keep published tags and binaries immutable.
    `python3 scripts/assemble-release.py --check`.
 6. Publish the reviewed commit/tag, manifest files, `RELEASE-MANIFEST.json`,
    `SHA256SUMS` and checksum sidecars. Download every published file and verify
-   SHA-256 and the remote source/tag. Protected GitLab main uses a reviewed MR.
+   SHA-256 and the remote source/tag.
 
 `release.sh` is an offline assembler: it reads no tokens, creates no tags, pushes
 no repositories and never contacts upstream maintainers' publication servers.
-Publishing uses the explicitly selected account/repository. Credentials and
-organization-specific profiles never belong in source, installers or reports.
+Credentials and private server profiles never belong in source, installers or reports.
 
 Обе платформы используют одну версию из `VERSION` и проверенный коммит. После
 сборки проверяются реальные EXE, PKG/DMG, восстановление/удаление, лицензии,

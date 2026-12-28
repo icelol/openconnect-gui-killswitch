@@ -1,0 +1,140 @@
+# IKEv2 on the installed program. A Linux next to it offers strongSwan and
+# ocserv at one address (tests/ikev2). Nothing here touches anybody's network.
+name: IKEv2 on Windows
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            base-devel git curl patch make perl bzip2 pkgconf ca-certificates
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-svg mingw-w64-ucrt-x86_64-qt6-scxml
+            mingw-w64-ucrt-x86_64-gnutls mingw-w64-ucrt-x86_64-libxml2
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-stoken mingw-w64-ucrt-x86_64-lz4
+            mingw-w64-ucrt-x86_64-spdlog mingw-w64-ucrt-x86_64-nsis
+      - uses: actions/cache/restore@v4
+        id: deps-cache
+        with:
+          path: |
+            build/deps
+            build/external
+          key: windows-ucrt64-deps-v2-${{ hashFiles('scripts/build-openconnect.sh', 'scripts/build-strongswan.sh', 'patches/*.patch', 'CMake/Includes/ProjectExternals*') }}
+      - name: Build and stage native client
+        run: sh scripts/build-windows.sh
+      - uses: actions/cache/save@v4
+        if: always() && steps.deps-cache.outputs.cache-hit != 'true' && hashFiles('build/deps/strongswan/stamp', 'build/deps/openconnect/ocgui-build-stamp') != ''
+        with:
+          path: |
+            build/deps
+            build/external
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers
+          path: |
+            dist/*windows*.exe
+            dist/*.sha256
+            dist/*-source.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: live-guard
+          path: build/bin/windows-guard-live.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: |
+            build/Testing/Temporary/LastTest.log
+            build/deps/strongswan/build/config.log
+            build/CMakeFiles/CMakeConfigureLog.yaml
+  # What was checked before must still hold with one program more.
+  smoke:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-openssl
+      - uses: actions/download-artifact@v4
+        with:
+          name: installers
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: live-guard
+          path: build/bin
+      - name: Test installed service and live WFP on this disposable runner
+        run: python3 tests/windows_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke
+          path: |
+            dist/windows-verification.json
+            dist/windows-service.log
+            dist/windows-installer.log
+  bench:
+    needs: build
+    # windows-2025: the only hosted image where WSL 2 works.
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        parts:
+          - authority_of_windows automatic openconnect
+          - without_udp wrong_password update clean_installation
+          - network_changes udp_closes data_is_dropped
+          - under_the_block
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: installers
+          path: dist
+      # One step: Linux with the gateway stops soon after the step that started it.
+      - name: Connect, change, lose, block, disconnect
+        shell: pwsh
+        timeout-minutes: 18
+        run: |
+          & tests\ikev2\start-gateway.ps1 -Shared "$PWD\shared"
+          $installer = Get-ChildItem dist -Recurse -Filter 'OpenConnect-GUI-KillSwitch-Setup-windows-x64-v*.exe' | Sort-Object { $_.Name.Length } | Select-Object -First 1
+          python tests\ikev2\scenario.py $installer.FullName shared ${{ matrix.parts }}
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ strategy.job-index }}
+          path: |
+            shared/*.log
+            shared/results.json

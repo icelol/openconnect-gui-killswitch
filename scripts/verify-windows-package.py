@@ -21,9 +21,14 @@ for path in stage.rglob('*'):
     count += 1
 assert (stage/'platforms/qwindows.dll').is_file()
 assert (stage/'wintun.dll').is_file()
+# IKEv2: the program, and what OpenSSL needs for a login with a password.
+assert (stage/'ocgui-ikev2.exe').is_file() and (stage/'ossl-modules/legacy.dll').is_file()
+assert any(stage.glob('libcrypto-*-x64.dll')) and (stage/'licenses/strongswan-6.2.0-LICENSE.txt').is_file()
 assert b'asInvoker' in (stage/'openconnect-gui.exe').read_bytes(), 'GUI must not request administrator elevation'
 assert (stage/'ca-bundle.crt').read_bytes().count(b'BEGIN CERTIFICATE') > 20
 assert not list(stage.rglob('*.pfx')) and not list(stage.rglob('*.p12'))
+# The settings of a company come only with the installer of a preset.
+assert not list(stage.rglob('office.json')) and not list(stage.rglob('default-servers.json'))
 
 # Several upstream MSYS2 packages install no license files. Their PACKAGE.txt
 # metadata and recipe URLs are not substitutes for the original notices.

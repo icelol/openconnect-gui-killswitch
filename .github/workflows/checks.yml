@@ -10,3 +10,5 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 scripts/validate-release.py
+      # The check server for administrators runs on Linux as a rule.
+      - run: python3 tests/office_kit_test.py

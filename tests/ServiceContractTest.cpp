@@ -4,10 +4,12 @@
 // (FakePf); the only sockets are local ones opened by these tests.
 #include "FakeLoginGateway.h"
 #include "FakePf.h"
+#include "LogShip.h"
 #include "MacBootGuard.h"
 #include "NetworkClient.h"
 #include "NetworkGuard.h"
 #include "NetworkService.h"
+#include "ServiceLog.h"
 #include "server_storage.h"
 #include "vpninfo.h"
 #include <QNetworkInterface>
@@ -17,12 +19,16 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QTemporaryFile>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QtTest>
 #include <arpa/inet.h>
+#include <bsm/audit.h>
 #include <csignal>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -38,14 +44,53 @@ NetworkGuard::Policy pinned(const QStringList& addresses, quint16 port = 8443)
 
 QJsonObject firewall(const NetworkService& service) { return service.status().value("firewall").toObject(); }
 
+// A caller of a test is at its desktop wherever the tests themselves run.
+ServiceUsers::Seat desktop(int, quint32&) { return ServiceUsers::Seat::Desktop; }
+
+// What the service says in its log meanwhile; in a test that is stderr.
+class LogHeard {
+public:
+    LogHeard() : m_saved(::dup(2))
+    {
+        std::fflush(stderr);
+        if (m_file.open()) ::dup2(m_file.handle(), 2);
+    }
+    ~LogHeard() { text(); }
+    QByteArray text()
+    {
+        if (m_saved >= 0) {
+            std::fflush(stderr);
+            ::dup2(m_saved, 2); ::close(m_saved); m_saved = -1;
+            QFile written(m_file.fileName());
+            if (written.open(QIODevice::ReadOnly)) m_text = written.readAll();
+        }
+        return m_text;
+    }
+private:
+    QTemporaryFile m_file;
+    int m_saved;
+    QByteArray m_text;
+};
+
 // The other half of the log tests below: this program started again as a
 // stand-in for the service, with its stdout and stderr in files.
 int logChild(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
     const QByteArray scenario(argv[2]);
-    ServiceLogStamper stamper;
+    // "script" names the file its stdout is, as the service knows the one of launchd.
+    ServiceLogStamper stamper(argc > 3 ? QString::fromLocal8Bit(argv[3]) : QString(), argc > 3 ? 20000 : 0);
     networkServiceLog("own line of the service");
+    if (scenario == "script") {
+        // What a network script prints at every connection, for months.
+        for (int line = 0; line < 3000; ++line) std::printf("%d add net 10.20.0.0: gateway 192.0.2.1\n", line);
+        std::fflush(stdout);
+        QProcess child;
+        child.setProcessChannelMode(QProcess::ForwardedChannels);
+        child.start("/bin/sh", {"-c", "i=3000; while [ $i -lt 6000 ]; do echo \"$i add net 10.20.0.0: gateway 192.0.2.1\"; i=$((i+1)); done"});
+        child.waitForFinished(20000);
+        return 0;
+    }
     if (scenario == "lines") {
         std::fputs("foreign line on stderr\n", stderr);
         std::printf("foreign line on stdout\n");
@@ -309,6 +354,55 @@ private slots:
         QCOMPARE(firewall(service).value("error").toString(), QString());
     }
 
+    // The end of the log for a client that may give commands anyway. Which
+    // files are read is not up to it.
+    void theServiceGivesItsLogInParts()
+    {
+        QTemporaryDir directory; FakePf pf; QString error;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json"));
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, getuid(), socket);
+        QCOMPARE(service.m_serviceLog.m_files, ServiceLogReader::systemFiles());
+        // What the service writes now comes last, and before it the file it wrote until that one was begun.
+        QCOMPARE(service.m_serviceLog.m_files.last(), networkServiceLogFile());
+        QCOMPARE(service.m_serviceLog.m_files.value(service.m_serviceLog.m_files.size() - 2), ServiceLog::previous(networkServiceLogFile()));
+        QCOMPARE(service.m_serviceLog.m_owner, 0u);
+        QVERIFY2(service.start(error), qPrintable(error));
+        const auto file = directory.filePath("service.log");
+        QByteArray written;
+        for (int index = 0; written.size() < 200000; ++index) written += "\"line\" " + QByteArray::number(index) + '\n';
+        QFile log(file); QVERIFY(log.open(QIODevice::WriteOnly) && log.write(written) == written.size()); log.close();
+        service.m_serviceLog.m_files = {file}; service.m_serviceLog.m_owner = getuid();
+        NetworkClient client(nullptr, socket, getuid());
+        client.start(); QTRY_VERIFY(client.available());
+        QSignalSpy lost(&client, &NetworkClient::unavailable);
+        const auto ask = [&](const QJsonObject& params, QString& refused) {
+            QJsonObject answer; bool done = false;
+            client.request("service-log", params, [&](const QJsonObject& result, const QString& why) { answer = result; refused = why; done = true; });
+            return QTest::qWaitFor([&] { return done; }) ? answer : QJsonObject();
+        };
+        QByteArray text; double from = 0; int parts = 0; bool end = false;
+        while (!end && ++parts < 50) {
+            QString refused;
+            const auto answer = ask({{"from", from}}, refused);
+            QCOMPARE(refused, QString());
+            text += answer.value("text").toString().toUtf8(); from = answer.value("next").toDouble(); end = answer.value("end").toBool();
+        }
+        QCOMPARE(text, "=== service.log ===\n" + written);
+        QVERIFY(parts > 4);
+        for (const auto& params : {QJsonObject{{"from", 0}, {"path", "/etc/master.passwd"}}, QJsonObject{{"from", -1}}, QJsonObject{}}) {
+            QString refused;
+            QVERIFY(ask(params, refused).isEmpty());
+            QCOMPARE(refused, QString("Unsupported service-log parameter"));
+        }
+        QVERIFY(lost.isEmpty()); // no message was too large
+        // A client that leaves in the middle keeps nothing here.
+        QString refused; ask({{"from", 0}}, refused);
+        QCOMPARE(service.m_serviceLog.m_reading.size(), 1);
+        service.m_clients.first()->abort();
+        QTRY_COMPARE(service.m_serviceLog.m_reading.size(), 0);
+    }
+
     void unconfirmedOffIsCheckedAgain()
     {
         QTemporaryDir directory; FakePf pf; QString error;
@@ -396,6 +490,64 @@ private slots:
         QVERIFY(!vpn.contains("attempt")); QVERIFY(!vpn.contains("attempts"));
     }
 
+    // The log of the service for a server of the company names every Connect.
+    // A real one, to a port where nobody listens: it is one line that waits in
+    // the file of the service for the next upload, without a word of the error.
+    void aConnectThatFailsWaitsForTheNextUploadOfTheLog()
+    {
+        QTemporaryDir directory; FakePf pf; QString error;
+        QVERIFY(QDir(directory.path()).mkpath("state"));
+        {
+            QFile policy(directory.filePath("office.json"));
+            QVERIFY(policy.open(QIODevice::WriteOnly));
+            policy.write("{\"schema\":1,\"version\":1,\"dns\":[\"10.20.0.2\"],\"records\":[\"office.example.com TXT here\"],"
+                         "\"logs\":{\"url\":\"https://logs.example.com/upload\"}}");
+        }
+        quint16 port = 0;
+        {
+            const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in name{}; name.sin_family = AF_INET; name.sin_len = sizeof(name);
+            name.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            socklen_t length = sizeof(name);
+            if (fd >= 0 && ::bind(fd, reinterpret_cast<sockaddr*>(&name), sizeof(name)) == 0
+                && ::getsockname(fd, reinterpret_cast<sockaddr*>(&name), &length) == 0) port = ntohs(name.sin_port);
+            if (fd >= 0) ::close(fd);
+        }
+        QVERIFY(port);
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json")); guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock"), kept = directory.filePath("state/log-upload.json");
+        NetworkService service(&guard, ServiceUsers::everybody(), socket);
+        service.m_atScreen = [] { return getuid(); };
+        service.m_seat = desktop;
+        OfficeMode::Environment computer;
+        computer.links = [](const QString&, bool) { return QList<Office::Link>(); };
+        computer.check = [](const Office::Link&, const QList<Office::CheckServer>&, const Office::Proofs&, const std::atomic<bool>*) { return Office::CheckResult(); };
+        computer.now = [] { return Office::Moment{1000, 1766646000}; };
+        service.setOffice(std::make_unique<OfficeMode>(directory.filePath("office.json"), directory.filePath("state"), computer));
+        service.setLogUpload(kept);
+        QVERIFY2(service.start(error), qPrintable(error)); service.m_monitor.stop();
+        QCOMPARE(service.status().value("logs").toObject().value("server").toString(), QString("logs.example.com"));
+        QVERIFY(!QFile::exists(kept)); // nothing to remember yet
+
+        NetworkClient client(nullptr, socket, getuid());
+        QSignalSpy events(&client, &NetworkClient::notification);
+        client.start();
+        QTRY_VERIFY(client.available());
+        client.request("connect", {{"gateway", QStringLiteral("https://127.0.0.1:%1").arg(port)}, {"protocol", "anyconnect"}});
+        QTRY_VERIFY_WITH_TIMEOUT(!eventsOf(events, "error").isEmpty(), 40000);
+        QTRY_VERIFY_WITH_TIMEOUT(!service.m_session && service.m_vpnState == "disconnected", 40000);
+        QFile file(kept);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto text = file.readAll();
+        const auto state = LogShip::State::parse(text);
+        QCOMPARE(state.sessions.size(), 1);
+        const auto record = state.sessions.first().toObject();
+        QCOMPARE(record.value("gateway").toString(), QString("127.0.0.1"));
+        QVERIFY2(!record.value("end").toString().isEmpty() && !record.contains("connected") && !record.value("started").toString().isEmpty(), text.constData());
+        QVERIFY(!text.contains(eventsOf(events, "error").first().value("message").toString().toUtf8()));
+        QCOMPARE(state.tried, 0); // nothing was sent: there was no tunnel
+    }
+
     // D7. The control socket is opened before any saved block is restored,
     // and a process that cannot open it leaves the firewall alone.
     void controlPathIsOpenedBeforeTheFirewallIsRestored()
@@ -423,6 +575,340 @@ private slots:
         // The first one still answers.
         NetworkClient client(nullptr, socket, getuid());
         client.start(); QTRY_VERIFY(client.available());
+    }
+
+    // 1.7. Everyone at the computer controls the service: whoever has the screen.
+    void theServiceListensToWhoeverHasTheScreen()
+    {
+        QTemporaryDir directory; FakePf pf; QString error;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json")); guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, ServiceUsers::everybody("4294967"), socket); // installed by somebody else
+        uint screen = getuid();
+        service.m_atScreen = [&screen] { return screen; };
+        service.m_seat = desktop;
+        QVERIFY2(service.start(error), qPrintable(error)); service.m_monitor.stop();
+        struct stat info{};
+        QCOMPARE(::lstat(qPrintable(socket), &info), 0);
+        QCOMPARE(info.st_mode & 0777, mode_t(0666)); QCOMPARE(info.st_uid, geteuid());
+        NetworkClient client(nullptr, socket, getuid());
+        QSignalSpy statuses(&client, &NetworkClient::statusChanged);
+        client.start(); QTRY_VERIFY(!statuses.isEmpty());
+        QCOMPARE(service.m_clients.size(), 1);
+
+        // Somebody else takes the screen: the VPN goes on, the control has gone with the screen.
+        service.m_session = new ServiceVpnSession(&guard, {}, &service);
+        service.m_vpnState = "connected"; service.m_vpnAccount = QString::number(getuid());
+        screen = getuid() + 1;
+        QString refused;
+        client.request("firewall", {{"enabled", true}, {"gateway", "https://203.0.113.10"}},
+            [&](const QJsonObject&, const QString& reason) { refused = reason; });
+        QTRY_VERIFY(!refused.isEmpty());
+        QVERIFY(service.m_clients.isEmpty());
+        QVERIFY(!guard.isRequested()); QVERIFY(!service.m_busy); QVERIFY(pf.installed.isEmpty());
+        QCOMPARE(service.m_vpnState, QString("connected")); QVERIFY(!service.m_session->m_cancelled);
+        statuses.clear();
+        QTest::qWait(2500); // the window knocks every second, and hears nothing
+        QVERIFY(statuses.isEmpty()); QVERIFY(service.m_clients.isEmpty());
+        // Nobody has the screen: neither has anybody the control.
+        screen = 0; QTest::qWait(1200);
+        QVERIFY(statuses.isEmpty());
+
+        // Back at the screen the window finds the VPN it has left.
+        screen = getuid();
+        QTRY_VERIFY_WITH_TIMEOUT(!statuses.isEmpty(), 5000);
+        const auto vpn = statuses.last().first().toJsonObject().value("vpn").toObject();
+        QCOMPARE(vpn.value("state").toString(), QString("connected")); QVERIFY(!vpn.contains("other"));
+    }
+
+    // Whatever the command: asked for by an account that has lost the screen
+    // it is not carried out, and there is not even an answer.
+    void noCommandIsForAnAccountWithoutTheScreen()
+    {
+        QTemporaryDir directory; FakePf pf; QString error;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json")); guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, ServiceUsers::everybody(), socket);
+        uint screen = getuid();
+        service.m_atScreen = [&screen] { return screen; };
+        service.m_seat = desktop;
+        QVERIFY2(service.start(error), qPrintable(error)); service.m_monitor.stop();
+        service.m_serviceLog.m_files.clear(); // the real ones are none of its business
+        const QHash<QString, QJsonObject> commands{{"status", {}}, {"diagnostics", {}}, {"service-log", {{"from", 0}}}, {"firewall", {{"enabled", true}}},
+            {"office", {{"mode", "never"}}}, {"open", {{"minutes", 15}, {"reason", "portal"}}}, {"close", {}}, {"office-journal", {}},
+            {"local-network", {{"here", true}, {"network", ""}}}, {"connect", {{"gateway", "https://127.0.0.1"}}}, {"disconnect", {}}, {"auth", {{"challenge", "1"}, {"accepted", true}}}};
+        for (auto command = commands.begin(); command != commands.end(); ++command) {
+            const auto message = QJsonDocument(QJsonObject{{"id", 1}, {"method", command.key()}, {"params", command.value()}}).toJson(QJsonDocument::Compact) + '\n';
+            for (const bool here : {true, false}) {
+                if (here && command.key() == "connect") continue; // it would begin a real one
+                screen = getuid();
+                QLocalSocket peer; peer.connectToServer(socket);
+                QTRY_VERIFY(peer.canReadLine());
+                peer.readAll(); // the state, which comes first
+                if (!here) screen = getuid() + 1;
+                peer.write(message);
+                if (here) {
+                    QByteArray heard;
+                    QTRY_VERIFY2((heard += peer.readAll()).contains("\"id\":1"), qPrintable(command.key()));
+                    continue;
+                }
+                QTRY_VERIFY2(peer.state() == QLocalSocket::UnconnectedState, qPrintable(command.key()));
+                QVERIFY2(peer.readAll().isEmpty(), qPrintable(command.key()));
+                QVERIFY(service.m_clients.isEmpty() && service.m_pendingProfile.isEmpty());
+            }
+            QTRY_VERIFY(!service.m_busy && !service.m_diagnostics.isRunning());
+        }
+    }
+
+    // The account at the screen is listened to from its desktop only. Signed in
+    // over SSH under the same name, or started by the system as a job of that
+    // account, a program gets no answer and its command is not carried out.
+    void theAccountAtTheScreenIsListenedToFromItsDesktopOnly()
+    {
+        using Seat = ServiceUsers::Seat;
+        QTemporaryDir directory; FakePf pf; QString error;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json")); guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, ServiceUsers::everybody(), socket);
+        service.m_atScreen = [] { return getuid(); };
+        Seat seat = Seat::Elsewhere;
+        int asked = 0;
+        service.m_seat = [&](int, quint32& bits) { ++asked; bits = 0x1020; return seat; };
+        QVERIFY2(service.start(error), qPrintable(error)); service.m_monitor.stop();
+        LogHeard log;
+        const auto message = [](const QString& method, const QJsonObject& params) {
+            return QJsonDocument(QJsonObject{{"id", 1}, {"method", method}, {"params", params}}).toJson(QJsonDocument::Compact) + '\n';
+        };
+        // Gone: the caller hung up, or let a program that has ended speak for it,
+        // before the system could be asked where it runs.
+        for (const auto where : {Seat::Elsewhere, Seat::Gone}) {
+            seat = where;
+            QLocalSocket peer; peer.connectToServer(socket);
+            QVERIFY(peer.waitForConnected(5000));
+            peer.write(message("firewall", {{"enabled", true}, {"gateway", "https://203.0.113.10"}}));
+            QTRY_COMPARE(peer.state(), QLocalSocket::UnconnectedState);
+            QVERIFY(peer.readAll().isEmpty()); // not even the state
+            QVERIFY(service.m_clients.isEmpty());
+            QVERIFY(!guard.isRequested()); QVERIFY(!service.m_busy); QVERIFY(pf.installed.isEmpty());
+        }
+        {
+            seat = Seat::Elsewhere;
+            NetworkClient window(nullptr, socket, getuid());
+            QSignalSpy statuses(&window, &NetworkClient::statusChanged);
+            window.start(); QTest::qWait(2500); // it knocks every second
+            QVERIFY(statuses.isEmpty()); QVERIFY(service.m_clients.isEmpty());
+            QVERIFY(asked >= 3);
+        }
+        // Support reads in the log why, once however often it knocks.
+        const auto said = log.text();
+        QCOMPARE(said.count("it does not run at the desktop (session bits 0x1020)"), 1);
+        QCOMPARE(said.count("it has gone before the system said where it runs"), 1);
+        QCOMPARE(said.count("is not listened to"), 2);
+
+        // From the desktop. The system is asked once for a connection: a program
+        // stays in the session it was started in.
+        seat = Seat::Desktop; asked = 0;
+        QLocalSocket peer; peer.connectToServer(socket);
+        QTRY_VERIFY(peer.canReadLine());
+        peer.readAll(); // the state, which comes first
+        seat = Seat::Elsewhere;
+        for (int round = 0; round < 3; ++round) {
+            peer.write(message("status", {}));
+            QByteArray heard;
+            QTRY_VERIFY((heard += peer.readAll()).contains("\"id\":1"));
+        }
+        QCOMPARE(asked, 1);
+        // The screen is asked about every time, as before.
+        service.m_atScreen = [] { return getuid() + 1; };
+        peer.write(message("status", {}));
+        QTRY_COMPARE(peer.state(), QLocalSocket::UnconnectedState);
+        QVERIFY(peer.readAll().isEmpty());
+    }
+
+    // A macOS that does not say where a program runs: the account at the screen
+    // decides alone, as it did before, and the log says so. Once, not for every
+    // knock of a window.
+    void withoutAnAnswerAboutTheSessionTheAccountDecides()
+    {
+        QTemporaryDir directory; FakePf pf; QString error;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json")); guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, ServiceUsers::everybody(), socket);
+        service.m_atScreen = [] { return getuid(); };
+        service.m_seat = [](int, quint32&) { return ServiceUsers::Seat::Untold; };
+        QVERIFY2(service.start(error), qPrintable(error)); service.m_monitor.stop();
+        LogHeard log;
+        for (int round = 0; round < 3; ++round) {
+            NetworkClient window(nullptr, socket, getuid());
+            window.start(); QTRY_VERIFY(window.available());
+            bool answered = false;
+            window.request("firewall", {{"enabled", false}}, [&](const QJsonObject&, const QString& reason) { answered = reason.isEmpty(); });
+            QTRY_VERIFY(answered);
+        }
+        const auto heard = log.text();
+        QCOMPARE(heard.count("does not say in which login session"), 1);
+    }
+
+    // Nothing made up: the system says who has the screen and where this test
+    // runs, and the service listens to a window of the test at its desktop.
+    void aProgramAtTheDesktopIsListenedTo()
+    {
+        auditinfo_addr_t mine{};
+        QCOMPARE(::getaudit_addr(&mine, sizeof mine), 0);
+        if (getuid() < ServiceUsers::firstPerson || ServiceUsers::atScreen() != getuid()
+            || ServiceUsers::seat(quint32(mine.ai_flags)) != ServiceUsers::Seat::Desktop)
+            QSKIP("This test does not run at the desktop of the account at the screen", 0);
+        QTemporaryDir directory; FakePf pf; QString error;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json")); guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, ServiceUsers::everybody(), socket);
+        QVERIFY2(service.start(error), qPrintable(error)); service.m_monitor.stop();
+        NetworkClient window(nullptr, socket, getuid());
+        QSignalSpy statuses(&window, &NetworkClient::statusChanged);
+        window.start(); QTRY_VERIFY(!statuses.isEmpty());
+        QCOMPARE(service.m_clients.size(), 1);
+        const auto seat = service.m_clients.first()->property("seat");
+        QVERIFY(seat.isValid());
+        QCOMPARE(seat.toInt(), int(ServiceUsers::Seat::Desktop));
+        QCOMPARE(service.m_seatsSaid, 0);
+    }
+
+    void withOneAccountTheScreenDoesNotMatter()
+    {
+        QTemporaryDir directory; FakePf pf; QString error;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json")); guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, getuid(), socket);
+        bool asked = false;
+        service.m_atScreen = [&asked] { asked = true; return 0u; };
+        service.m_seat = [&asked](int, quint32&) { asked = true; return ServiceUsers::Seat::Elsewhere; };
+        QVERIFY2(service.start(error), qPrintable(error)); service.m_monitor.stop();
+        struct stat info{};
+        QCOMPARE(::lstat(qPrintable(socket), &info), 0);
+        QCOMPARE(info.st_mode & 0777, mode_t(0600)); QCOMPARE(info.st_uid, getuid());
+        NetworkClient client(nullptr, socket, getuid());
+        client.start(); QTRY_VERIFY(client.available());
+        bool answered = false;
+        client.request("firewall", {{"enabled", false}}, [&](const QJsonObject&, const QString& reason) { answered = reason.isEmpty(); });
+        QTRY_VERIFY(answered);
+        QVERIFY(!asked);
+        // Another account is refused there, whoever has the screen.
+        QTemporaryDir elsewhere; FakePf other;
+        NetworkGuard second(std::ref(other), elsewhere.filePath("state.json")); second.requestEnabled(false);
+        NetworkService foreign(&second, getuid(), elsewhere.filePath("control.sock"));
+        QVERIFY2(foreign.start(error), qPrintable(error)); foreign.m_monitor.stop();
+        foreign.m_users = ServiceUsers(getuid() + 1);
+        NetworkClient stranger(nullptr, elsewhere.filePath("control.sock"), getuid());
+        QSignalSpy statuses(&stranger, &NetworkClient::statusChanged);
+        stranger.start(); QTest::qWait(300);
+        QVERIFY(statuses.isEmpty()); QVERIFY(foreign.m_clients.isEmpty());
+        // As a rule the file is closed to it already, and the window says why.
+        QCOMPARE(::chmod(qPrintable(elsewhere.filePath("control.sock")), 0), 0);
+        NetworkClient closed(nullptr, elsewhere.filePath("control.sock"), getuid());
+        QSignalSpy reasons(&closed, &NetworkClient::unavailable);
+        closed.start(); QTRY_VERIFY(!reasons.isEmpty());
+        QVERIFY2(reasons.first().first().toString().contains("из другой учётной записи"), qPrintable(reasons.first().first().toString()));
+        NetworkClient missing(nullptr, elsewhere.filePath("missing.sock"), getuid());
+        QSignalSpy others(&missing, &NetworkClient::unavailable);
+        missing.start(); QTRY_VERIFY(!others.isEmpty());
+        QVERIFY(others.first().first().toString().startsWith("Системная служба недоступна"));
+    }
+
+    // The VPN belongs to the account that connected it. Others see that there is
+    // one and may end it; its questions are not for them.
+    void theVpnBelongsToTheAccountThatConnectedIt()
+    {
+        QTemporaryDir directory; FakePf pf; QString error;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json")); guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, ServiceUsers::everybody(), socket);
+        service.m_atScreen = [] { return getuid(); };
+        service.m_seat = desktop;
+        QVERIFY2(service.start(error), qPrintable(error)); service.m_monitor.stop();
+        service.m_busy = true; // the Connect waits, no real one is made
+        struct Window {
+            NetworkClient client;
+            QSignalSpy events, statuses;
+            explicit Window(const QString& path) : client(nullptr, path, getuid()),
+                events(&client, &NetworkClient::notification), statuses(&client, &NetworkClient::statusChanged) { client.start(); }
+            QJsonObject vpn() const { return statuses.isEmpty() ? QJsonObject() : statuses.last().first().toJsonObject().value("vpn").toObject(); }
+        };
+        Window neighbour(socket);
+        QTRY_VERIFY(!neighbour.statuses.isEmpty());
+        // One test has one account. That of an administrator is let in next to
+        // it, as two people are who are signed in to one Windows computer.
+        service.m_clients.first()->setProperty("account", "0");
+        auto owner = std::make_unique<Window>(socket);
+        QTRY_VERIFY(!owner->statuses.isEmpty());
+        owner->client.request("connect", {{"gateway", "https://127.0.0.1"}, {"protocol", "anyconnect"}});
+        QTRY_COMPARE(owner->vpn().value("state").toString(), QString("connecting"));
+        QCOMPARE(service.m_vpnAccount, QString::number(getuid()));
+        QVERIFY(!owner->vpn().contains("other"));
+        QTRY_VERIFY(neighbour.vpn().value("other").toBool());
+        // Asked for, the state says the same.
+        QJsonObject asked;
+        neighbour.client.request("status", {}, [&](const QJsonObject& state, const QString&) { asked = state; });
+        QTRY_VERIFY(!asked.isEmpty());
+        QVERIFY(asked.value("vpn").toObject().value("other").toBool());
+        QString taken;
+        neighbour.client.request("connect", {{"gateway", "https://127.0.0.2"}, {"protocol", "anyconnect"}},
+            [&](const QJsonObject&, const QString& reason) { taken = reason; });
+        QTRY_COMPARE(taken, QString("VPN session is already running"));
+        QCOMPARE(service.m_vpnAccount, QString::number(getuid()));
+
+        // A question goes to the window that connects, and only that one answers.
+        service.m_pendingProfile = {};
+        service.m_session = new ServiceVpnSession(&guard, {}, &service);
+        connect(service.m_session, &ServiceVpnSession::notification, &service, &NetworkService::sessionEvent);
+        auto question = QtConcurrent::run([session = service.m_session] {
+            QString answer;
+            return session->input("Test", "Password:", {}, true, {}, {}, answer) ? answer : QString();
+        });
+        QTRY_COMPARE(eventsOf(owner->events, "auth").size(), 1);
+        const auto challenge = eventsOf(owner->events, "auth").first().value("challenge");
+        QString foreign;
+        neighbour.client.request("auth", {{"challenge", challenge}, {"accepted", true}, {"answer", "of somebody else"}},
+            [&](const QJsonObject&, const QString& reason) { foreign = reason; });
+        QTRY_COMPARE(foreign, QString("No matching authentication challenge"));
+        QVERIFY(service.m_session->awaitingInput());
+        QVERIFY(eventsOf(neighbour.events, "auth").isEmpty());
+        owner->client.request("auth", {{"challenge", challenge}, {"accepted", true}, {"answer", "of the owner"}});
+        QTRY_VERIFY(question.isFinished());
+        QCOMPARE(question.result(), QString("of the owner"));
+
+        // The person closes the window and the VPN stays. Its next question is
+        // for another window of the same account, not for whoever is there.
+        service.m_vpnState = "connected";
+        owner.reset();
+        QTRY_COMPARE(service.m_clients.size(), 1);
+        const QJsonObject next{{"event", "auth"}, {"challenge", "2"}, {"title", "Test"}, {"label", "Code:"}, {"secret", true}};
+        service.m_session->m_beside = true; // a tunnel waits, and goes on without the answer
+        service.sessionEvent(next);
+        QVERIFY(!service.m_owner); QVERIFY(!service.m_session->m_cancelled);
+        Window again(socket);
+        QTRY_VERIFY(!again.statuses.isEmpty());
+        QCOMPARE(again.vpn().value("state").toString(), QString("connected")); QVERIFY(!again.vpn().contains("other"));
+        service.sessionEvent(next);
+        QTRY_COMPARE(eventsOf(again.events, "auth").size(), 1);
+        QVERIFY(eventsOf(neighbour.events, "auth").isEmpty());
+
+        // The other person ends it. The window of the owner learns that it was a person.
+        neighbour.client.request("disconnect");
+        QTRY_COMPARE(eventsOf(again.events, "ended").size(), 1);
+        QVERIFY(service.m_session->m_cancelled); QCOMPARE(service.m_vpnState, QString("disconnecting"));
+        QVERIFY(eventsOf(neighbour.events, "ended").isEmpty());
+        // Ended by its owner it is no news to anybody.
+        again.client.request("disconnect");
+        bool done = false;
+        again.client.request("status", {}, [&](const QJsonObject&, const QString&) { done = true; });
+        QTRY_VERIFY(done);
+        QCOMPARE(eventsOf(again.events, "ended").size(), 1);
+        // Nothing of it stays once it is over.
+        delete service.m_session; service.m_session = nullptr;
+        service.m_vpnState = "disconnected"; service.broadcast();
+        QTRY_COMPARE(neighbour.vpn().value("state").toString(), QString("disconnected"));
+        QVERIFY(!neighbour.vpn().contains("other"));
+        service.m_busy = false;
     }
 
     // D2. The time limit before the login form ends one attempt; it is not
@@ -1149,6 +1635,43 @@ private slots:
         QCOMPARE(outLines, (QStringList{"foreign line on stdout", "line of a child process"}));
     }
 
+    // The file launchd opens for what the network script prints is never
+    // given back: the service keeps the end of it, in place.
+    void whatTheNetworkScriptPrintsDoesNotGrowWithoutEnd_data()
+    {
+        QTest::addColumn<bool>("atTheEnd");
+        QTest::newRow("opened for writing at its end, as launchd does") << true;
+        QTest::newRow("opened for writing where it stands") << false;
+    }
+    void whatTheNetworkScriptPrintsDoesNotGrowWithoutEnd()
+    {
+        QFETCH(bool, atTheEnd);
+        QTemporaryDir directory;
+        const auto out = directory.filePath("out.log"), err = directory.filePath("err.log");
+        QProcess child;
+        child.setStandardOutputFile(out, atTheEnd ? QIODevice::Append : QIODevice::Truncate); child.setStandardErrorFile(err);
+        child.start(QCoreApplication::applicationFilePath(), {"--log-child", "script", out});
+        QVERIFY(child.waitForFinished(60000));
+        QCOMPARE(child.exitStatus(), QProcess::NormalExit); QCOMPARE(child.exitCode(), 0);
+        QFile file(out); QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto text = file.readAll();
+        QVERIFY2(text.size() > 9000 && text.size() <= 20000, qPrintable(QString::number(text.size())));
+        QVERIFY(text.endsWith('\n') && !text.contains('\0'));
+        const QRegularExpression stamped("^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}[+-]\\d\\d:\\d\\d (\\d+) add net 10\\.20\\.0\\.0: gateway 192\\.0\\.2\\.1$");
+        int expected = -1;
+        for (const auto& line : text.chopped(1).split('\n')) {
+            const auto match = stamped.match(QString::fromUtf8(line));
+            QVERIFY2(match.hasMatch(), line.constData()); // whole lines, the first one too
+            const int number = match.captured(1).toInt();
+            QVERIFY2(expected < 0 || number == expected, line.constData());
+            expected = number + 1;
+        }
+        QCOMPARE(expected, 6000); // the newest stay
+        QCOMPARE(QDir(directory.path()).entryList(QDir::Files | QDir::Hidden), (QStringList{"err.log", "out.log"}));
+        QFile errors(err); QVERIFY(errors.open(QIODevice::ReadOnly));
+        QVERIFY(errors.readAll().endsWith(" own line of the service\n"));
+    }
+
     // Review finding. What is written just before abort(), a Qt fatal or a
     // crash is still in the stamper's pipe when the process dies.
     void lastWordsBeforeAFatalSignalReachTheLog()
@@ -1277,7 +1800,7 @@ private slots:
 
 int main(int argc, char** argv)
 {
-    if (argc == 3 && !qstrcmp(argv[1], "--log-child")) return logChild(argc, argv);
+    if (argc >= 3 && !qstrcmp(argv[1], "--log-child")) return logChild(argc, argv);
     QApplication app(argc, argv);
     ServiceContractTest test;
     return QTest::qExec(&test, argc, argv);

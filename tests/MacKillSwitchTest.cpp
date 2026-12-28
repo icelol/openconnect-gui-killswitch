@@ -213,6 +213,51 @@ private slots:
         QVERIFY(!NetworkGuard::rules(policy(), error).contains("ocgui_ks_dns"));
     }
 
+    void ikeIsOpenForItsSessionAndNoLonger()
+    {
+        QTemporaryDir directory; FakePf pf; QString error;
+        const auto boot = directory.filePath("boot.json");
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json"), boot);
+        const QUrl gateway("https://203.0.113.20");
+        QVERIFY(guard.arm(gateway, error));
+        const auto rule = [&](const char* address, int port) {
+            const auto result = parse(QStringLiteral("pass out quick inet proto udp from any to %1 port %2 user 0 keep state (if-bound) label \"ocgui_ks_ike\"\n").arg(address).arg(port).toUtf8());
+            return result.exitCode ? QStringLiteral("not a rule") : result.output.trimmed();
+        };
+        const auto closed = pf.installed;
+        QVERIFY(!closed.contains("ocgui_ks_ike"));
+        QFile saved(boot); QVERIFY(saved.open(QIODevice::ReadOnly)); const auto before = saved.readAll(); saved.close();
+        QVERIFY2(guard.allowIke(error), qPrintable(error));
+        for (const int port : {500, 4500}) QVERIFY2(pf.installed.contains(rule("203.0.113.20", port)), qPrintable(pf.installed));
+        QCOMPARE(pf.installed.count("ocgui_ks_ike"), 2);
+        QVERIFY(pf.installed.trimmed().endsWith("label \"ocgui_ks_block\""));
+        // The next start knows nothing of it.
+        QVERIFY(saved.open(QIODevice::ReadOnly)); QCOMPARE(saved.readAll(), before); saved.close();
+        // Enabling again, or a second attempt, does not take it from the session.
+        QVERIFY(guard.arm(gateway, error)); QCOMPARE(pf.installed.count("ocgui_ks_ike"), 2);
+        // The session goes on over OpenConnect: only this is taken back.
+        QVERIFY2(guard.allowIke(error, false), qPrintable(error)); QCOMPARE(pf.installed, closed);
+        QVERIFY(guard.allowIke(error)); QCOMPARE(pf.installed.count("ocgui_ks_ike"), 2);
+        QVERIFY(guard.lockTunnel(error));
+        QCOMPARE(pf.installed, closed);
+        // A block that is loaded while the session runs has it from the start.
+        QVERIFY(guard.disable(error)); guard.requestEnabled(false);
+        QVERIFY(guard.allowIke(error)); QVERIFY(!pf.installed.contains("ocgui_ks_ike"));
+        guard.requestEnabled(true); QVERIFY2(guard.arm(gateway, error), qPrintable(error));
+        QCOMPARE(pf.installed.count("ocgui_ks_ike"), 2);
+        QVERIFY(guard.prepareConnection(gateway, error)); // the next Connect begins without it
+        QVERIFY(guard.lockTunnel(error)); QVERIFY(!pf.installed.contains("ocgui_ks_ike"));
+
+        auto p = policy(); p.ike = true; p.addresses = QStringList{"203.0.113.20", "2001:db8::20"};
+        const auto text = NetworkGuard::rules(p, error);
+        QCOMPARE(text.count("ocgui_ks_ike"), 2); // IPv4 only
+        MacPfStates::State state; state.remote = QHostAddress("203.0.113.20"); state.family = 2;
+        state.interfaceName = "en0"; state.direction = 2; state.protocol = 17; state.remotePort = 4500;
+        QVERIFY(MacPfStates::permitted(state, p, true)); QVERIFY(!MacPfStates::permitted(state, p, false));
+        state.remotePort = 501; QVERIFY(!MacPfStates::permitted(state, p, true));
+        state.remotePort = 500; p.ike = false; QVERIFY(!MacPfStates::permitted(state, p, true));
+    }
+
     void negotiatedGatewayAndPortArePinnedForOnlyTheCurrentSession()
     {
         QTemporaryDir directory; FakePf pf; QString error;
@@ -357,6 +402,35 @@ private slots:
             QCOMPARE(backup.readAll(), damaged);
             NetworkGuard restarted(std::ref(pf), state, boot);
             QVERIFY(restarted.restoreBootProtection(error)); QVERIFY(!restarted.isArmed());
+        }
+    }
+    void ofFilesDamagedAgainAndAgainThreeCopiesStay()
+    {
+        QTemporaryDir directory; FakePf pf; QString error;
+        const auto state = directory.filePath("state.json");
+        const auto boot = directory.filePath("boot.json");
+        for (int time = 1; time <= 6; ++time) {
+            {
+                NetworkGuard oldService(std::ref(pf), state, boot);
+                QVERIFY2(oldService.armPinned(policy(), error), qPrintable(error));
+            }
+            for (const auto& path : {state, boot}) {
+                QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+                file.write("{\"schema\":1,\"damaged\":" + QByteArray::number(time) + ',');
+            }
+            NetworkGuard service(std::ref(pf), state, boot);
+            QVERIFY(!service.restoreBootProtection(error));
+            QVERIFY2(service.disable(error), qPrintable(error));
+            QTest::qSleep(20); // the copies are told apart by when they were set aside
+        }
+        for (const auto name : {"state.json", "boot.json"}) {
+            QStringList kept;
+            for (const auto& copy : QDir(directory.path()).entryInfoList({QLatin1String(name) + ".corrupt.*"}, QDir::Files)) {
+                QFile file(copy.filePath()); QVERIFY(file.open(QIODevice::ReadOnly));
+                kept << QString::fromLatin1(file.readAll());
+            }
+            kept.sort();
+            QCOMPARE(kept, (QStringList{"{\"schema\":1,\"damaged\":4,", "{\"schema\":1,\"damaged\":5,", "{\"schema\":1,\"damaged\":6,"}));
         }
     }
     void exactStateDeletionRespectsOriginalDirectionAndPorts()

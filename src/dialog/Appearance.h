@@ -226,6 +226,19 @@ inline QIcon plusIcon(const QColor& color, int side = 20)
     return QIcon(pixmap);
 }
 
+// A cross: closes a small panel.
+inline QIcon crossIcon(const QColor& color, int side = 12)
+{
+    QPixmap pixmap = glyphCanvas(side);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(color, 1.5, Qt::SolidLine, Qt::RoundCap));
+    const qreal first = side * 0.2, last = side * 0.8;
+    painter.drawLine(QPointF(first, first), QPointF(last, last));
+    painter.drawLine(QPointF(first, last), QPointF(last, first));
+    return QIcon(pixmap);
+}
+
 // The mark of a line that opens: pointing right when closed, down when open.
 // Both are drawn in the same box, so the caption next to it does not move.
 inline QIcon chevronIcon(const QColor& color, bool open, int side = 12)
@@ -302,9 +315,10 @@ inline QString styleSheet(bool dark = qApp && isDark(qApp->palette()))
         "QFrame#errorCard, QFrame#panelErrorCard, QFrame#killSwitchStatusFrame[problem=\"true\"] {"
         " background: %2; border: 1px solid %5; border-radius: 8px; }"
         "QFrame#killSwitchStatusFrame[problem=\"false\"] { background: transparent; border: none; }"
-        "QFrame#noticeCard { background: %6; border: 1px solid %7; border-radius: 8px; }"
+        "QFrame#noticeCard, QFrame#portalCard { background: %6; border: 1px solid %7; border-radius: 8px; }"
         "QFrame#confirmCard, QFrame#panelConfirm { background: %6; border: 1px solid %7; border-radius: 8px; }"
         "QToolButton[role=\"disclosure\"] { border: none; color: %8; padding: 2px 0; }"
+        "QToolButton#connectionTypeButton { padding: 0; }" // one more line of the text above it
         "QLineEdit#quickAddressEdit { border: 1px solid #66808080; border-radius: 8px; padding: 6px 10px;"
         " background: palette(base); }"
         "QLineEdit#quickAddressEdit:focus { border-color: #1f6feb; }"

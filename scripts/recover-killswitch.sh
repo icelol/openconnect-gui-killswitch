@@ -22,11 +22,12 @@ anchor='com.apple/000.openconnect-gui-killswitch'
 state='/var/run/openconnect-gui-killswitch/state.json'
 support='/Library/Application Support/OpenConnect-GUI-KillSwitch'
 boot="$support/boot.json"
+suspended="$support/office-suspended"
 daemon='/Library/LaunchDaemons/net.openconnect-vpn.killswitch.service.plist'
 
 # These parents are installed root-owned. Never follow a substituted file or
 # directory while performing an administrator repair.
-for path in "$support" /var/run/openconnect-gui-killswitch "$boot" "$state"; do
+for path in "$support" /var/run/openconnect-gui-killswitch "$boot" "$state" "$suspended"; do
     if [ -L "$path" ]; then
         printf 'Unsafe recovery path: %s\n' "$path" >&2
         exit 1
@@ -38,6 +39,11 @@ quarantine() {
     if /bin/mv -f "$1" "$saved"; then
         /bin/chmod 600 "$saved"
         printf 'Invalid recovery metadata retained at: %s\n' "$saved" >&2
+        # The three set aside last stay, as the service keeps them: a file that
+        # is damaged again and again must not fill the folder.
+        /bin/ls -tc "$1".corrupt.* 2>/dev/null | /usr/bin/tail -n +4 | while IFS= read -r older; do
+            [ -L "$older" ] || /bin/rm -f "$older"
+        done || :
     else
         /bin/rm -f "$saved"
         return 1
@@ -70,6 +76,22 @@ if [ -d "$support" ]; then
         fi
     else
         boot_saved=false
+    fi
+    # Blocking outside the office closes by itself, so it would do that again a
+    # second after this repair. The service reads here until when it has to
+    # leave the network open: for a day, then the mode comes back.
+    if [ -e "$support/office.json" ] || [ -e "$support/office-state.json" ]; then
+        if now=$(/bin/date +%s) && temporary=$(/usr/bin/mktemp "$support/.office-suspended.XXXXXX"); then
+            if /usr/bin/printf '%s\n' "$((now + 86400))" > "$temporary" \
+                && /usr/sbin/chown root:wheel "$temporary" && /bin/mv -f "$temporary" "$suspended"; then
+                printf '%s\n' 'Blocking outside the office is paused for 24 hours.'
+            else
+                /bin/rm -f "$temporary"
+                boot_saved=false
+            fi
+        else
+            boot_saved=false
+        fi
     fi
 fi
 

@@ -39,6 +39,7 @@ public slots:
 private:
     QVBoxLayout* addPage(QTabWidget* tabs, const QString& title);
     void addOptions(QVBoxLayout* page, const char* section);
+    void showRowsOfType();
     void refreshSavedPassword();
     void showSavedPassword();
     void forgetSavedPassword();
@@ -64,4 +65,7 @@ private:
     QSpinBox* m_reconnect;
     QSpinBox* m_dtlsPeriod;
     QHash<QString, QWidget*> m_optionControls;
+    // What has a meaning for one of the two kinds of VPN only.
+    QList<QWidget*> m_openConnectRows, m_ikev2Rows;
+    QList<int> m_openConnectPages;
 };

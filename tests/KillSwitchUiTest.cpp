@@ -12,12 +12,14 @@
 #include "dialog/Motion.h"
 #include "dialog/PowerButton.h"
 #include "dialog/ServerListView.h"
+#include "dialog/OtherAccount.h"
 #include "dialog/StepIndicator.h"
 #include "VpnOptions.h"
 #include "DefaultServers.h"
 #include "Lang.h"
 #include <QSpinBox>
 #include "dialog/NewProfileDialog.h"
+#include "dialog/ConnectionWay.h"
 #include "FileLogger.h"
 #include "server_storage.h"
 #include "VpnProgress.h"
@@ -579,6 +581,87 @@ private slots:
         QVERIFY(pf.installed.isEmpty());
     }
 
+    // The person types an address and saves. The name is the program's business
+    // until somebody wants another one.
+    void aNewServerIsNamedAfterItsAddress()
+    {
+        OcSettings settings;
+        QMap<QString, QVariant> original;
+        for (const auto& key : settings.allKeys()) original.insert(key, settings.value(key));
+        const auto restore = qScopeGuard([&] {
+            settings.clear();
+            for (auto it = original.cbegin(); it != original.cend(); ++it) settings.setValue(it.key(), it.value());
+            settings.sync();
+        });
+        settings.clear(); settings.sync();
+        struct Form {
+            NewProfileDialog dialog;
+            QLineEdit* address = dialog.findChild<QLineEdit*>("lineEditGateway");
+            QLineEdit* name = dialog.findChild<QLineEdit*>("lineEditName");
+            QLabel* problem = dialog.findChild<QLabel*>("labelProblem");
+            QPushButton* save = dialog.findChild<QDialogButtonBox*>("buttonBox")->button(QDialogButtonBox::Save);
+            QPushButton* connect = dialog.findChild<QDialogButtonBox*>("buttonBox")->button(QDialogButtonBox::SaveAll);
+            Form() { dialog.show(); }
+            void type(QLineEdit* field, const QString& text) { field->selectAll(); QTest::keyClick(field, Qt::Key_Backspace); QTest::keyClicks(field, text); }
+            bool ready() const { return save->isEnabled() && connect->isEnabled() && problem->isHidden(); }
+            bool refused() const { return !save->isEnabled() && !connect->isEnabled() && problem->isVisible() && !problem->text().isEmpty(); }
+        };
+        {
+            Form form;
+            QVERIFY(!form.save->isEnabled() && form.problem->isHidden() && form.name->isEnabled());
+            const QList<QPair<QString, QString>> typed{{"vpn.example.test", "vpn.example.test"}, {"https://vpn.example.test/", "vpn.example.test"},
+                {"  VPN.Example.test  ", "vpn.example.test"}, {"vpn.example.test:8443/group", "vpn.example.test:8443"}, {"192.0.2.7", "192.0.2.7"}, {"[2001:db8::7]:444", "2001:db8::7:444"}};
+            for (const auto& [address, name] : typed) {
+                form.type(form.address, address);
+                QCOMPARE(form.name->text(), name);
+                QVERIFY2(form.ready(), qPrintable(address + ": " + form.problem->text()));
+            }
+            for (const auto wrong : {"http://vpn.example.test", "https://", "two words", "vpn.example.test:port"}) {
+                form.type(form.address, wrong);
+                QVERIFY2(form.name->text().isEmpty() && !form.save->isEnabled(), wrong);
+                QCOMPARE(form.refused(), qstrcmp(wrong, "https://") != 0); // that one is only half typed
+            }
+            // A name of the person's own stays while the address changes ...
+            form.type(form.address, "vpn.example.test");
+            form.type(form.name, "Office");
+            form.type(form.address, " other.example.test ");
+            QCOMPARE(form.name->text(), QString("Office"));
+            QVERIFY(form.ready());
+            form.type(form.name, "a/b");
+            QVERIFY(form.refused());
+            // ... and an empty one is that of the address again.
+            form.type(form.name, "");
+            QVERIFY(form.ready());
+            QCOMPARE(form.name->placeholderText(), QString("other.example.test"));
+            form.save->click();
+            QCOMPARE(form.dialog.result(), int(QDialog::Accepted));
+            QCOMPARE(form.dialog.getNewProfileName(), QString("other.example.test"));
+        }
+        StoredServer stored; QString name = "other.example.test";
+        QCOMPARE(stored.load(name), 1);
+        QCOMPARE(stored.get_server_gateway(), QString("other.example.test"));
+        {
+            // The same address once more: another name, and a word about a taken one.
+            Form form;
+            form.type(form.address, "https://other.example.test");
+            QCOMPARE(form.name->text(), QString("other.example.test (2)"));
+            QVERIFY(form.ready());
+            form.type(form.name, "other.example.test");
+            QVERIFY(form.refused());
+            form.type(form.name, "Second");
+            QVERIFY(form.ready());
+            if (const auto picture = qEnvironmentVariable("NEW_SERVER_PICTURE"); !picture.isEmpty()) {
+                form.type(form.name, "other.example.test"); form.dialog.grab().save(picture);
+            }
+        }
+        // The window with all settings does the same.
+        ServerSettingsDialog all({});
+        all.findChild<QLineEdit*>("gatewayEdit")->setText("other.example.test");
+        QCOMPARE(all.findChild<QLineEdit*>("nameEdit")->placeholderText(), QString("other.example.test (2)"));
+        QMetaObject::invokeMethod(all.findChild<QDialogButtonBox*>(), "accepted");
+        QCOMPARE(all.profileName(), QString("other.example.test (2)"));
+    }
+
     void enterInTheServerFieldLeavesNoPhantomEntry()
     {
         OcSettings settings;
@@ -664,7 +747,7 @@ private slots:
         QCOMPARE(profiles->count(), 1);
         QCOMPARE(profiles->currentText(), savedName);
         QCOMPARE(service.m_pendingProfile.value("gateway").toString(), QString("https://vpn.example.test"));
-        QCOMPARE(service.m_pendingProfile.value("protocol").toString(), QString("anyconnect"));
+        QCOMPARE(service.m_pendingProfile.value("protocol").toString(), QString("auto"));
         QTRY_COMPARE(button->text(), QString("Отменить"));
         button->click();
         QTRY_COMPARE(button->text(), QString("Подключиться"));
@@ -1171,7 +1254,8 @@ private slots:
         for (const auto& option : VpnOptions::all()) {
             const auto key = QLatin1String(option.key);
             QVERIFY2(!keys.contains(key), option.key); keys.insert(key);
-            QVERIFY2(QByteArray(option.cli).startsWith("--"), option.key);
+            // A setting is for OpenConnect, for IKEv2 or for both.
+            QVERIFY2(option.cli ? QByteArray(option.cli).startsWith("--") : VpnOptions::forIkev2(option), option.key);
             for (const char* text : {option.titleEn, option.titleRu, option.helpEn, option.helpRu})
                 QVERIFY2(text && qstrlen(text) > 8, option.key);
             QVERIFY2(VpnOptions::valid(option, QJsonValue::fromVariant(VpnOptions::defaultValue(option))), option.key);
@@ -1237,7 +1321,8 @@ private slots:
             {"dtlsCiphers", "AES256-SHA"}, {"dtls12Ciphers", "ECDHE-RSA-AES256-GCM-SHA384"}};
         // One value for every entry of the table: a new setting cannot be
         // added without also being exercised against the library here.
-        QCOMPARE(options.size(), VpnOptions::all().size());
+        const auto& all = VpnOptions::all();
+        QCOMPARE(options.size(), std::count_if(all.cbegin(), all.cend(), VpnOptions::forOpenConnect));
         QString error;
         QVERIFY2(VpnOptions::validate(options, error), qPrintable(error));
         auto profile = new StoredServer;
@@ -1440,6 +1525,72 @@ private slots:
         QVERIFY(opened);
     }
 
+    // Settings, diagnostics, and next to whatever has gone wrong: the same
+    // button. It only opens the window that says what will be in the file.
+    void theReportForSupportIsOnePressAway()
+    {
+        QTemporaryDir directory;
+        Firewall pf;
+        NetworkGuard guard(std::ref(pf), directory.filePath("state.json"));
+        guard.requestEnabled(false);
+        const auto socket = directory.filePath("control.sock");
+        NetworkService service(&guard, getuid(), socket);
+        QString error; QVERIFY(service.start(error));
+        auto client = new NetworkClient(nullptr, socket, getuid());
+        MainWindow window(nullptr, false, QString(), nullptr, client);
+        window.show();
+        QTRY_VERIFY(client->available());
+        QTRY_VERIFY(!window.m_serviceStatus.isEmpty());
+        QCoreApplication::processEvents(); // the settings folder of the test may hold servers of others
+        const auto opensIt = [&](QPushButton* button) {
+            if (!button || button->isHidden() || button->text() != QStringLiteral("Собрать отчёт…")) return false;
+            button->click();
+            auto dialog = window.findChild<QDialog*>("reportDialog");
+            if (!dialog || !dialog->isVisible() || !dialog->isModal()) return false;
+            const bool says = dialog->findChild<QLabel*>("reportText")->text().contains(QStringLiteral("адреса серверов"));
+            dialog->close();
+            return says && QTest::qWaitFor([&] { return !window.findChild<QDialog*>("reportDialog"); });
+        };
+        auto link = window.findChild<QPushButton*>("reportLink");
+        auto card = window.findChild<QFrame*>("errorCard"), block = window.findChild<QFrame*>("killSwitchStatusFrame"), notice = window.findChild<QFrame*>("noticeCard");
+        QVERIFY(link && link->isHidden()); // nothing has gone wrong
+        // The VPN, then the block as well, then the block alone.
+        window.showVpnError("Сервер не отвечает.");
+        QVERIFY(link->parentWidget() == card && link->isVisible());
+        QVERIFY(opensIt(link));
+        window.setKillSwitchStatus("Блокировка не включена.", true);
+        QVERIFY(link->parentWidget() == card);
+        window.showVpnError({});
+        QVERIFY(link->parentWidget() == block && link->isVisible());
+        window.setKillSwitchStatus("Выключено.", false);
+        QVERIFY(link->isHidden());
+        // What was shown is remembered for the report, without repeating it.
+        QCOMPARE(window.m_reportMemory.failures().size(), 1);
+        QVERIFY(window.m_reportMemory.failures().first().endsWith("Сервер не отвечает."));
+
+        bool inSettings = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto settings = window.findChild<QDialog*>("preferencesDialog");
+            inSettings = settings && opensIt(settings->findChild<QPushButton*>("preferencesReportButton"));
+            if (settings) settings->reject();
+        });
+        window.showPreferences();
+        QVERIFY(inSettings);
+        window.showDiagnostics();
+        auto diagnostics = window.findChild<QDialog*>("diagnosticsDialog"); QVERIFY(diagnostics);
+        QVERIFY(opensIt(diagnostics->findChild<QPushButton*>("diagnosticsReportButton")));
+        diagnostics->close();
+
+        // The service is gone, and with it everything the window could say.
+        service.m_server.close(); for (auto peer : service.m_clients) peer->abort();
+        QTRY_VERIFY_WITH_TIMEOUT(!notice->isHidden(), 20000);
+        QTRY_VERIFY(link->parentWidget() == notice && link->isVisible());
+        QVERIFY(opensIt(link));
+        Lang::setChoice("en"); window.retranslateUi();
+        QCOMPARE(link->text(), QString("Make a report…"));
+        Lang::setChoice("ru"); window.retranslateUi();
+    }
+
     void aDroppedConnectionIsAnnouncedAndRestoredButAUserDisconnectIsNot()
     {
         QTemporaryDir directory;
@@ -1511,6 +1662,128 @@ private slots:
         QVERIFY(!timer->isActive());
     }
 
+    // 1.7. Two people at one computer: the VPN of one in the window of the other.
+    void theVpnOfAnotherAccountIsShownCanBeEndedAndIsNotFollowed()
+    {
+        ServiceRig rig; QVERIFY(rig.start(true, true));
+        auto& window = *rig.window;
+        auto& service = rig.service;
+        window.minimize_on_connect = true; // of a server of this person
+        auto timer = window.findChild<QTimer*>("vpnReconnectTimer"); QVERIFY(timer);
+        auto line = window.findChild<QLabel*>("vpnPhaseLabel");
+        auto list = window.findChild<ServerListView*>("serverListView");
+        auto profiles = window.findChild<QComboBox*>("serverList");
+        QVERIFY(profiles->currentIndex() >= 0);
+        const QString server = profiles->currentText();
+        const auto setState = [&](const char* state, const QJsonObject& details) {
+            service.m_vpnState = state; service.m_vpnDetails = details; service.broadcast();
+        };
+        const auto other = QString::number(getuid() + 1), own = QString::number(getuid());
+
+        // This window is bringing its own VPN back when the other person connects.
+        window.m_recovering = true; timer->start(60000);
+        service.m_vpnAccount = other;
+        setState("connecting", {{"phase", "credentials"}});
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_CONNECTING));
+        QVERIFY(!window.m_recovering); QVERIFY(!timer->isActive());
+        // The password is not asked for here, and the line does not say so.
+        QVERIFY2(line->text().startsWith("VPN подключается из другой учётной записи"), qPrintable(line->text()));
+        QCOMPARE(window.m_trayIcon->toolTip(), QString("VPN подключается из другой учётной записи"));
+        setState("connected", {{"ip", "10.23.0.2"}});
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_CONNECTED));
+        QCOMPARE(window.findChild<QLabel*>("statusTitleLabel")->text(), QString("Подключено"));
+        QVERIFY2(line->text().startsWith("VPN подключён из другой учётной записи"), qPrintable(line->text()));
+        QVERIFY(!line->text().contains(server));
+        QCOMPARE(window.m_trayIcon->toolTip(), QString("VPN подключён из другой учётной записи"));
+        QVERIFY(window.isVisible()); // it is hidden after a connection of its own only
+        QVERIFY(!window.m_wasConnected);
+        QCOMPARE(list->activeRow(), -1); // none of these servers is the one
+        QVERIFY(profiles->itemData(profiles->currentIndex(), Qt::AccessibleDescriptionRole).toString().isEmpty());
+
+        // The switch works here as well, for the server of that VPN and not for the chosen one.
+        service.m_session = new ServiceVpnSession(&rig.guard, {}, &service);
+        service.m_gateway = "https://elsewhere.example.test";
+        QVERIFY(window.selectedGateway() != service.m_gateway);
+        window.requestKillSwitch(true);
+        QTRY_VERIFY(service.m_desired);
+        QCOMPARE(service.m_gateway, QString("https://elsewhere.example.test"));
+        QVERIFY2(window.m_requestError.isEmpty(), qPrintable(window.m_requestError));
+        service.m_desired = false; rig.guard.requestEnabled(false); service.broadcast();
+        QVERIFY(rig.drain());
+
+        // Quitting ends no VPN of somebody else, with the block or without, and asks nothing.
+        window.m_confirmedArmed = true;
+        window.findChild<QAction*>("actionQuit")->trigger();
+        QVERIFY(!window.m_quitRequested);
+        QVERIFY(rig.drain());
+        QVERIFY(!service.m_session->m_cancelled);
+        QCOMPARE(service.m_vpnState, QString("connected"));
+
+        // The button ends it. Nobody brings it back from here afterwards.
+        window.m_userDisconnect = false;
+        window.findChild<QPushButton*>("connectionButton")->click();
+        QTRY_VERIFY(service.m_session->m_cancelled);
+        delete service.m_session; service.m_session = nullptr;
+        setState("disconnected", {});
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_DISCONNECTED));
+        QTest::qWait(50);
+        QVERIFY(!window.m_recovering); QVERIFY(!timer->isActive());
+        // The other person ends it themselves: no loss for this window either.
+        window.m_userDisconnect = false;
+        setState("connected", {{"ip", "10.23.0.2"}});
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_CONNECTED));
+        setState("disconnected", {});
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_DISCONNECTED));
+        QTest::qWait(50);
+        QVERIFY(!window.m_recovering); QVERIFY(!timer->isActive());
+
+        // The other way round: the VPN of this window, ended by the other person.
+        window.minimize_on_connect = false;
+        service.m_vpnAccount = own;
+        setState("connected", {{"ip", "10.23.0.2"}});
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_CONNECTED));
+        QVERIFY(line->text().startsWith(server)); QVERIFY(window.m_wasConnected);
+        QCOMPARE(list->activeRow(), profiles->currentIndex());
+        service.m_session = new ServiceVpnSession(&rig.guard, {}, &service);
+        NetworkClient neighbour(nullptr, rig.socket, getuid());
+        neighbour.start(); QTRY_VERIFY(neighbour.available());
+        QTRY_COMPARE(service.m_clients.size(), 2);
+        service.m_clients.last()->setProperty("account", "0"); // let in at any time, as two people are at one Windows computer
+        neighbour.request("disconnect");
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_DISCONNECTING));
+        QVERIFY(window.m_userDisconnect);
+        delete service.m_session; service.m_session = nullptr;
+        setState("disconnected", {});
+        QTRY_COMPARE(window.m_remoteVpnState, int(STATUS_DISCONNECTED));
+        QTest::qWait(50);
+        QVERIFY(!window.m_recovering); QVERIFY(!timer->isActive());
+        QVERIFY(Lang::russian());
+        QCOMPARE(OtherAccount::endedTitle(), QString("VPN отключён"));
+        service.m_busy = false;
+    }
+
+    // The list of the installer is one file for the computer; what has been
+    // taken from it is kept by every account for itself.
+    void everyAccountGetsTheServersOfTheInstaller()
+    {
+        QTemporaryDir directory;
+        const auto path = directory.filePath("default-servers.json");
+        QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("{\"selected\":\"Office\",\"servers\":[{\"name\":\"Office\",\"gateway\":\"vpn.example.test\"}]}"); file.close();
+        const auto restore = qScopeGuard([this] { QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDirectory.path()); });
+        for (const auto account : {"first", "second"}) {
+            QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.filePath(account));
+            int added = 0;
+            QCOMPARE(DefaultServers::import(path, &added), QString("Office"));
+            QCOMPARE(added, 1);
+            QCOMPARE(OcSettings().value("server:Office/server").toString(), QString("https://vpn.example.test"));
+            // Removed by one person it stays removed for that one only.
+            OcSettings().remove("server:Office");
+            DefaultServers::import(path, &added);
+            QCOMPARE(added, 0);
+        }
+    }
+
     void serversPreparedByTheAdministratorAreAddedOnceAndCheckedLikeTypedOnes()
     {
         QTemporaryDir directory;
@@ -1519,10 +1792,10 @@ private slots:
             QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate)); file.write(json);
         };
         write(QByteArray(
-            "{'selected': 'Office MSK', 'servers': ["
-            "{'name': 'Office MSK', 'gateway': 'vpn.example.test', 'tls12Only': true,"
+            "{'selected': 'Main office', 'servers': ["
+            "{'name': 'Main office', 'gateway': 'vpn.example.test', 'tls12Only': true,"
             "'options': {'tcpKeepalive': 60, 'mtu': 99999, 'script': '/tmp/x'}},"
-            "{'name': 'Office SPB', 'gateway': 'https://spb.example.test:8443/staff', 'protocol': 'anyconnect'},"
+            "{'name': 'Branch office', 'gateway': 'https://branch.example.test:8443/staff', 'protocol': 'anyconnect'},"
             "{'name': 'With password', 'gateway': 'https://user:secret@vpn.example.test'},"
             "{'name': 'Plain http', 'gateway': 'http://vpn.example.test'},"
             "{'name': 'bad/name', 'gateway': 'vpn.example.test'},"
@@ -1531,57 +1804,79 @@ private slots:
             "]}").replace('\'', '"'));
         OcSettings settings;
         int added = 0;
-        QCOMPARE(DefaultServers::import(path, &added), QString("Office MSK"));
+        QCOMPARE(DefaultServers::import(path, &added), QString("Main office"));
         QCOMPARE(added, 2);
-        QCOMPARE(settings.value("server:Office MSK/server").toString(), QString("https://vpn.example.test"));
-        QVERIFY(settings.value("server:Office MSK/tls12-only").toBool());
-        QCOMPARE(settings.value("server:Office MSK/option-tcpKeepalive").toInt(), 60);
-        QVERIFY(!settings.contains("server:Office MSK/option-mtu"));      // out of range
-        QVERIFY(!settings.contains("server:Office MSK/option-script"));   // not a setting
-        QCOMPARE(settings.value("server:Office SPB/server").toString(), QString("https://spb.example.test:8443/staff"));
+        QCOMPARE(settings.value("server:Main office/server").toString(), QString("https://vpn.example.test"));
+        QVERIFY(settings.value("server:Main office/tls12-only").toBool());
+        QCOMPARE(settings.value("server:Main office/option-tcpKeepalive").toInt(), 60);
+        QVERIFY(!settings.contains("server:Main office/option-mtu"));      // out of range
+        QVERIFY(!settings.contains("server:Main office/option-script"));   // not a setting
+        QCOMPARE(settings.value("server:Branch office/server").toString(), QString("https://branch.example.test:8443/staff"));
         for (const auto& refused : {"With password", "Plain http", "bad/name", "Not an address"})
             QVERIFY2(!settings.contains(QString("server:%1/server").arg(refused)), refused);
 
         // The user removes one server and edits the other: neither comes back.
-        settings.remove("server:Office SPB");
-        settings.setValue("server:Office MSK/server", "https://changed.example.test");
+        settings.remove("server:Branch office");
+        settings.setValue("server:Main office/server", "https://changed.example.test");
         QCOMPARE(DefaultServers::import(path, &added), QString());
         QCOMPARE(added, 0);
-        QVERIFY(!settings.contains("server:Office SPB/server"));
-        QCOMPARE(settings.value("server:Office MSK/server").toString(), QString("https://changed.example.test"));
+        QVERIFY(!settings.contains("server:Branch office/server"));
+        QCOMPARE(settings.value("server:Main office/server").toString(), QString("https://changed.example.test"));
 
         // The administrator moves a server: only an untouched copy follows.
         // A password remembered for the old address is forgotten on the way:
         // once the address is rewritten nothing in the interface names it.
-        settings.setValue("server:Office MSK/server", "https://vpn.example.test");
-        settings.setValue("server:Office MSK/username", "ivanov");
+        settings.setValue("server:Main office/server", "https://vpn.example.test");
+        settings.setValue("server:Main office/username", "ivanov");
         const auto store = std::make_shared<FakeSecretStore>();
         SecretStore::setBackendForTests(store);
         const auto closeStore = qScopeGuard([] { useClosedStore(); });
         const QString oldKey = SecretStore::key("vpn.example.test", 443, "ivanov");
         store->entries.insert(oldKey, "Zx81-stored-secret");
-        StoredServer::set_password_remembered("Office MSK", true);
-        QVERIFY(SavedPassword::stored(SavedPassword::ofProfile("Office MSK")));
+        StoredServer::set_password_remembered("Main office", true);
+        QVERIFY(SavedPassword::stored(SavedPassword::ofProfile("Main office")));
         // The same file once more: nothing moved, nothing forgotten.
         DefaultServers::import(path, &added);
-        QVERIFY(SavedPassword::stored(SavedPassword::ofProfile("Office MSK")));
+        QVERIFY(SavedPassword::stored(SavedPassword::ofProfile("Main office")));
         write(QByteArray(
-            "{'servers': [{'name': 'Office MSK', 'gateway': 'new.example.test'}]}").replace('\'', '"'));
+            "{'servers': [{'name': 'Main office', 'gateway': 'new.example.test'}]}").replace('\'', '"'));
         DefaultServers::import(path, &added);
         QCOMPARE(added, 0);
-        QCOMPARE(settings.value("server:Office MSK/server").toString(), QString("https://new.example.test"));
+        QCOMPARE(settings.value("server:Main office/server").toString(), QString("https://new.example.test"));
         QVERIFY2(store->entries.isEmpty(), qPrintable(store->entries.keys().join(' ').replace('\n', '/')));
-        QVERIFY(!StoredServer::password_remembered("Office MSK"));
+        QVERIFY(!StoredServer::password_remembered("Main office"));
         settings.sync();
-        QVERIFY(!settings.contains("server:Office MSK/password-remembered"));
-        QCOMPARE(settings.value("server:Office MSK/username").toString(), QString("ivanov")); // the login stays
+        QVERIFY(!settings.contains("server:Main office/password-remembered"));
+        QCOMPARE(settings.value("server:Main office/username").toString(), QString("ivanov")); // the login stays
         // A password remembered at the new address is not touched by the next start.
         const QString newKey = SecretStore::key("new.example.test", 443, "ivanov");
         store->entries.insert(newKey, "Zx81-stored-secret");
-        StoredServer::set_password_remembered("Office MSK", true);
+        StoredServer::set_password_remembered("Main office", true);
         DefaultServers::import(path, &added);
         QVERIFY(store->entries.contains(newKey));
-        QVERIFY(StoredServer::password_remembered("Office MSK"));
+        QVERIFY(StoredServer::password_remembered("Main office"));
+
+        // A server given before there was IKEv2 learns of it, once; what the
+        // user has chosen stays, and so does a server with another address.
+        const auto offer = [&](const char* type) {
+            write(QByteArray("{'servers': [{'name': 'Main office', 'gateway': 'new.example.test', 'protocol': '").replace('\'', '"') + type
+                + QByteArray("'}]}").replace('\'', '"'));
+            DefaultServers::import(path, &added);
+            return StoredServer::protocol_of("Main office");
+        };
+        settings.remove("ProvisionedType"); // as 1.5.0 has left it
+        QCOMPARE(StoredServer::protocol_of("Main office"), QString("anyconnect"));
+        QCOMPARE(offer("auto"), QString("auto"));
+        QVERIFY(StoredServer::change_protocol("Main office", "anyconnect"));
+        QCOMPARE(offer("auto"), QString("anyconnect"));
+        QCOMPARE(offer("ikev2"), QString("anyconnect"));
+        settings.remove("ProvisionedType");
+        QVERIFY(StoredServer::change_protocol("Main office", "ikev2"));
+        QCOMPARE(offer("auto"), QString("ikev2"));
+        settings.remove("ProvisionedType");
+        QVERIFY(StoredServer::change_protocol("Main office", "anyconnect"));
+        settings.setValue("server:Main office/server", "https://changed.example.test");
+        QCOMPARE(offer("auto"), QString("anyconnect"));
 
         // Not JSON, too large, missing: nothing happens.
         write("not json");
@@ -1589,7 +1884,7 @@ private slots:
         write(QByteArray(70 * 1024, ' '));
         QCOMPARE(DefaultServers::import(path, &added), QString());
         QCOMPARE(DefaultServers::import(directory.filePath("absent.json"), &added), QString());
-        settings.remove("server:Office MSK"); settings.remove("Provisioned");
+        settings.remove("server:Main office"); settings.remove("Provisioned"); settings.remove("ProvisionedType");
     }
 
     void mainWindowHasNoTroubleshootingButtonsAndChangesLanguage()
@@ -1853,21 +2148,24 @@ private slots:
         client.start(); QTRY_VERIFY(client.available());
         QString failure = "pending";
         const auto reply = [&](const QJsonObject&, const QString& message) { failure = message; };
+        // The guard calls itself armed (and not armed) before the rules are
+        // there (and gone): only the end of the command says that they are.
+        const auto settled = [&](bool armed) { return failure != "pending" && !service.m_busy && guard.isArmed() == armed; };
         client.request("firewall", {{"enabled", true}, {"gateway", "https://203.0.113.10"}}, reply);
-        QTRY_VERIFY(guard.isArmed()); QCOMPARE(failure, QString());
+        QTRY_VERIFY(settled(true)); QCOMPARE(failure, QString());
         // The GUI sends no gateway with OFF.
+        failure = "pending";
         client.request("firewall", {{"enabled", false}, {"gateway", ""}}, reply);
-        QTRY_VERIFY(!guard.isArmed());
+        QTRY_VERIFY(settled(false));
         failure = "pending";
         client.request("firewall", {{"enabled", true}, {"gateway", "https://203.0.113.10:443"}}, reply);
-        QTRY_VERIFY(failure != "pending");
+        QTRY_VERIFY(settled(true));
         QCOMPARE(failure, QString());
-        QTRY_VERIFY(guard.isArmed());
         // Another gateway still requires disconnecting first.
         failure = "pending";
         client.request("firewall", {{"enabled", true}, {"gateway", "https://203.0.113.99"}}, reply);
         QTRY_VERIFY(failure.contains("Disconnect the current VPN"));
-        QVERIFY(pf.installed.contains("203.0.113.10"));
+        QVERIFY2(pf.installed.contains("203.0.113.10"), qPrintable("the rules are: " + pf.installed));
     }
 
     void passedCheckClearsAnEarlierFirewallError()
@@ -2615,7 +2913,7 @@ private slots:
         }
     }
 
-    // The audit of 1.3.2 found most firewall errors shown in English. Every
+    // Firewall errors must not be shown in English in the Russian interface: every
     // message the service sources assign to an error has a Russian text.
     void everyFirewallMessageOfTheServiceHasARussianText()
     {
@@ -2955,7 +3253,7 @@ private slots:
             std::unique_ptr<QMenu> menu(window.serverMenu(second));
             QStringList names;
             for (auto action : menu->actions()) if (!action->isSeparator()) names << action->objectName();
-            QCOMPARE(names, QStringList({"serverMenuConnect", "serverMenuSettings", "serverMenuRemove",
+            QCOMPARE(names, QStringList({"serverMenuConnect", "serverMenuType", "serverMenuSettings", "serverMenuRemove",
                 "actionNewProfile", "actionNewProfileAdvanced"}));
             for (auto action : menu->actions()) QVERIFY(action->isSeparator() || action->isEnabled());
             // On empty space only "add" makes sense.
@@ -3104,6 +3402,13 @@ private slots:
         QGuiApplication::clipboard()->clear();
         copy->click();
         QCOMPARE(QGuiApplication::clipboard()->text(), MainWindow::recoveryCommand());
+        // Kept out by the choice of the administrator nothing is broken: not a
+        // word about installing it again.
+        emit client->unavailable("На этом компьютере программой управляют из другой учётной записи. Так настроил администратор.");
+        QVERIFY2(notice->text().contains("из другой учётной записи") && !notice->text().contains("установите"), qPrintable(notice->text()));
+        QVERIFY(command->isHidden() && copy->isHidden());
+        emit client->unavailable("Системная служба недоступна. Установите обновление приложения.");
+        QVERIFY(notice->text().contains("установите приложение заново") && !command->isHidden());
         // The switch works through the service; without it a click could only
         // fail, and nothing of that failure is left when the service is back.
         auto toggle = window.findChild<QCheckBox*>("killSwitchCheckBox");
@@ -3345,6 +3650,87 @@ private slots:
         window.showVpnError({});
     }
 
+    // On Windows the application came up as nothing but an icon even when a
+    // person opened it. The setting is about signing in to the computer only.
+    void onlyTheStartAtSignInMayLeaveTheWindowClosed()
+    {
+        const auto forget = [] {
+            OcSettings settings;
+            settings.remove("Settings/iconOnlyAtSignIn"); settings.remove("Settings/startMinimized");
+        };
+        const auto store = [](const char* key, bool value) { OcSettings settings; settings.setValue(key, value); };
+        const auto cleanUp = qScopeGuard(forget);
+        const auto startsHidden = [](bool atSignIn, bool tray = true, bool iconOnly = false) {
+            MainWindow window(nullptr, tray);
+            return window.startsHidden(atSignIn, iconOnly);
+        };
+
+        store("Settings/iconOnlyAtSignIn", true);
+        QVERIFY(startsHidden(true));
+        QVERIFY(!startsHidden(false));       // opened by a person: always a window
+        QVERIFY(!startsHidden(true, false)); // no icon to open it from
+        store("Settings/iconOnlyAtSignIn", false);
+        QVERIFY(!startsHidden(true)); QVERIFY(!startsHidden(false));
+        // A silent update asks for the icon alone, whatever the setting says;
+        // without an icon there is a window all the same.
+        QVERIFY(startsHidden(false, true, true)); QVERIFY(!startsHidden(false, false, true));
+
+        // The key of 1.4.1 and earlier. On macOS its value goes on for the
+        // login item; it never keeps the window closed for a person any more.
+        forget();
+#ifdef Q_OS_MACOS
+        QVERIFY(!startsHidden(true));
+#else
+        QVERIFY(startsHidden(true));
+#endif
+        // Every window stores the new key as it goes, so the old one counts once.
+        forget(); store("Settings/startMinimized", true);
+        QVERIFY(startsHidden(true)); QVERIFY(!startsHidden(false));
+
+        // What the settings window says and saves is this very setting.
+        forget(); store("Settings/iconOnlyAtSignIn", true);
+        MainWindow window(nullptr, true);
+        bool shown = false;
+        QTimer::singleShot(0, &window, [&] {
+            auto settings = window.findChild<QDialog*>("preferencesDialog");
+            if (auto box = settings ? settings->findChild<QCheckBox*>("startHiddenBox") : nullptr) {
+                shown = box->isChecked() && box->accessibleName() == QString("При входе в систему — только значок");
+                box->setChecked(false);
+            }
+            if (settings) settings->accept();
+        });
+        window.showPreferences();
+        QVERIFY(shown);
+        QVERIFY(!window.startsHidden(true));
+        window.writeSettings();
+        OcSettings saved;
+        QCOMPARE(saved.value("Settings/iconOnlyAtSignIn").toBool(), false);
+    }
+
+    // Started as the icon alone and closed again, the application stored the
+    // place of a window that never existed: the top left corner of the screen.
+    void thePlaceOfAWindowNobodySawIsNotStored()
+    {
+        const QString key = "MainWindow/geometry";
+        const auto stored = [&key] { OcSettings settings; return settings.value(key).toByteArray(); };
+        const auto before = stored();
+        const auto restore = qScopeGuard([&] {
+            OcSettings settings;
+            if (before.isEmpty()) settings.remove(key); else settings.setValue(key, before);
+        });
+        { OcSettings settings; settings.remove(key); }
+        { MainWindow hidden(nullptr, true); }
+        QVERIFY(stored().isEmpty());
+        {
+            MainWindow shown(nullptr, true); shown.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&shown));
+        }
+        const auto place = stored();
+        QVERIFY(!place.isEmpty());
+        { MainWindow hidden(nullptr, true); }
+        QCOMPARE(stored(), place);
+    }
+
     void aWindowThatWasNeverShownIsNotSizedBeforeItsFirstShow()
     {
         QTemporaryDir directory; Firewall pf; QString error;
@@ -3446,7 +3832,7 @@ private slots:
         window.syncTrayPanel();
         QVERIFY(!panel->servers->isHidden());
         // A long name gives way in the panel; the address after it stays.
-        const QString longName = "Центральный офис компании в Екатеринбурге, резервный канал связи";
+        const QString longName = "Центральный офис с очень длинным названием, резервный канал связи";
         profiles->setItemText(profiles->currentIndex(), longName);
         window.findChild<QLabel*>("vpnPhaseLabel")->setText(longName + " · 10.23.0.2 · 00:07");
         const QString shown = window.panelSubtitle();
@@ -3648,10 +4034,13 @@ private slots:
             {"panel-blocked", "Сеть заблокирована"}, {"panel-confirm", "Не подключено"},
             {"disconnecting", "Отключение…"}, {"blocked-connecting", "Подключение…"},
             {"blocked-details", "Сеть заблокирована"}, {"starting", "Связь со службой…"},
-            {"panel-error", "Не подключено"}, {"panel-unreachable", "Нет связи со службой"}};
+            {"panel-error", "Не подключено"}, {"panel-unreachable", "Нет связи со службой"},
+            {"connected-ikev2", "Подключено"}, {"connected-instead", "Подключено"}, {"reconnecting", "Переподключение…"},
+            {"error-ikev2", "Не подключено"}, {"type-menu", "Не подключено"},
+            {"other-account", "Подключено"}, {"panel-other-account", "Подключено"}};
         for (const auto& view : MainWindow::previewViews()) {
             // Windows of their own, not states of the main one: see thePasswordViewsOfThePreview...
-            if (view == "server" || view == "preferences" || view == "diagnostics"
+            if (view == "server" || view == "preferences" || view == "diagnostics" || view == "report"
                 || view == "server-password" || view.startsWith("password")) continue;
             QVERIFY2(titles.contains(view), qPrintable(view));
             MainWindow window(nullptr, true);
@@ -5046,12 +5435,28 @@ private slots:
         const auto back = qScopeGuard([chosen] { Lang::setChoice(chosen); });
         for (const auto language : {"ru", "en"}) {
             Lang::setChoice(language);
-            const QString phrase = SavedPassword::confirmationReason("Офис Москва");
-            QCOMPARE(phrase, QString(Lang::russian() ? "подключиться к «Офис Москва»" : "connect to “Офис Москва”"));
+            const QString phrase = SavedPassword::confirmationReason("Главный офис");
+            QCOMPARE(phrase, QString(Lang::russian() ? "подключиться к «Главный офис»" : "connect to “Главный офис”"));
             QVERIFY2(phrase.at(0).isLower(), language);
             QVERIFY2(!phrase.endsWith('.'), language);
             QVERIFY2(!phrase.contains('\n'), language);
         }
+    }
+
+    // Whom the report must not name: also somebody who has typed a name at a
+    // login that failed and was saved nowhere.
+    void theReportKnowsWhoseNamesToTakeOut()
+    {
+        SignInRig rig;
+        rig.addServer("Names A", "https://vpn-a.example.test", "ivanov");
+        rig.addServer("Names B", "https://vpn-b.example.test");
+        QVERIFY(rig.begin());
+        QVERIFY(StoredServer::usernames().contains("ivanov"));
+        rig.window->showInputPrompt({{"event", "auth"}, {"challenge", "1"}, {"title", "Логин VPN"}, {"secret", false}, {"field", "username"}}, true);
+        QInputDialog* question = nullptr;
+        QTRY_VERIFY((question = rig.window->findChild<QInputDialog*>()));
+        question->setTextValue("p.sidorov"); question->accept();
+        QCOMPARE(rig.window->m_reportMemory.vpnUsers(), QStringList{"p.sidorov"});
     }
 
     // No test and no picture of the preview reaches the password store of the
@@ -5158,6 +5563,334 @@ private slots:
         QVERIFY(!saved->grab().toImage().isNull());
         OcSettings preview;
         preview.remove("server:Preview office");
+    }
+
+    // ---- 1.6: one server, two kinds of VPN ----
+
+    void theTypeOfTheConnectionIsChosenUnderTheTitle()
+    {
+        SignInRig rig;
+        rig.addServer("Both ways", "https://vpn.example.com");
+        rig.addServer("From an old version", "https://old.example.com");
+        rig.addServer("Other equipment", "https://gp.example.com");
+        {
+            OcSettings settings;
+            settings.setValue("server:Both ways/protocol-name", "auto");
+            settings.setValue("server:Both ways/option-mtu", 1300);
+            settings.remove("server:From an old version/protocol-name");
+            settings.setValue("server:Other equipment/protocol-name", "gp");
+        }
+        QVERIFY(rig.begin()); rig.calm();
+        auto& window = *rig.window;
+        auto servers = window.findChild<QComboBox*>("serverList");
+        auto button = window.findChild<QToolButton*>("connectionTypeButton"); QVERIFY(button);
+        const auto choose = [&](const char* name) { servers->setCurrentIndex(servers->findText(name)); };
+
+        choose("Both ways");
+        QCOMPARE(button->text(), QString("Тип подключения: автоматически"));
+        QVERIFY(button->isVisible() && button->isEnabled() && !button->icon().isNull());
+        QVERIFY(button->toolTip().contains("Сначала IKEv2"));
+        choose("Other equipment");
+        QVERIFY2(button->text().contains("GlobalProtect"), qPrintable(button->text()));
+        // What an earlier version has saved stays what it was.
+        choose("From an old version");
+        QCOMPARE(button->text(), QString("Тип подключения: OpenConnect"));
+
+        const auto opened = [&]() -> QMenu* {
+            button->click();
+            for (auto menu : window.findChildren<QMenu*>("connectionTypeMenu")) if (menu->isVisible()) return menu;
+            return nullptr;
+        };
+        const auto names = [](const QMenu* menu) {
+            QStringList result;
+            for (auto action : menu->actions()) result << action->text() + (action->isChecked() ? "*" : "");
+            return result;
+        };
+        auto menu = opened(); QVERIFY(menu);
+        QCOMPARE(names(menu), (QStringList{"Автоматически", "IKEv2", "OpenConnect*"}));
+        menu->close();
+        choose("Both ways");
+        menu = opened(); QVERIFY(menu);
+        QCOMPARE(names(menu), (QStringList{"Автоматически*", "IKEv2", "OpenConnect"}));
+        menu->findChild<QAction*>("connectionType_ikev2")->trigger();
+        menu->close();
+        QCOMPARE(button->text(), QString("Тип подключения: IKEv2"));
+        // That one value of that one server has changed.
+        QCOMPARE(rig.setting("Both ways", "protocol-name"), QString("ikev2"));
+        QCOMPARE(rig.setting("Both ways", "option-mtu"), QString("1300"));
+        QCOMPARE(rig.setting("From an old version", "protocol-name"), QString());
+        QCOMPARE(rig.setting("Other equipment", "protocol-name"), QString("gp"));
+
+        // The same in the menu of the server, for the row it is opened on.
+        std::unique_ptr<QMenu> row(window.serverMenu(servers->findText("Other equipment")));
+        auto types = row->findChild<QMenu*>("serverMenuType"); QVERIFY(types && types->isEnabled());
+        QCOMPARE(names(types).size(), 4);
+        QVERIFY(names(types).last().contains("GlobalProtect") && names(types).last().endsWith("*"));
+        types->findChild<QAction*>("connectionType_auto")->trigger();
+        QCOMPARE(rig.setting("Other equipment", "protocol-name"), QString("auto"));
+        QCOMPARE(button->text(), QString("Тип подключения: IKEv2")); // of the chosen server
+
+        // Connect asks the service for exactly that.
+        window.on_connectClicked();
+        QTRY_VERIFY(!rig.service.m_pendingProfile.isEmpty());
+        QCOMPARE(rig.service.m_pendingProfile.value("protocol").toString(), QString("ikev2"));
+    }
+
+    void theTypeOfARunningSessionIsSaid()
+    {
+        ServiceRig rig; QVERIFY(rig.start(true));
+        const auto calm = rig.calm();
+        auto& window = *rig.window;
+        auto button = window.findChild<QToolButton*>("connectionTypeButton");
+        auto details = window.findChild<QLabel*>("connectionTypeLabel");
+        auto title = window.findChild<QLabel*>("statusTitleLabel");
+        const auto show = [&](const QString& state, const QJsonObject& more) {
+            QJsonObject vpn{{"state", state}, {"phase", state == "connected" ? "connected" : "login"}, {"phaseElapsedMs", "1000"}};
+            for (auto it = more.begin(); it != more.end(); ++it) vpn.insert(it.key(), it.value());
+            auto status = calm; status.insert("vpn", vpn);
+            window.applyServiceStatus(status);
+        };
+        show("connecting", {{"way", QJsonObject{{"type", "ikev2"}, {"automatic", true}}}});
+        QCOMPARE(button->text(), QString("IKEv2, выбран автоматически"));
+        QVERIFY(!button->isEnabled()); // the choice belongs to the next connection
+        show("connecting", {{"way", QJsonObject{{"type", "openconnect"}, {"automatic", true}, {"instead", "silent"}}}});
+        QCOMPARE(button->text(), QString("OpenConnect, выбран автоматически"));
+        QVERIFY(button->toolTip().contains("не ответил"));
+        show("connected", {{"ip", "10.20.4.17"}, {"cstp", "TLS 1.3"}, {"way", QJsonObject{{"type", "openconnect"}, {"automatic", true}, {"instead", "silent"}}}});
+        QVERIFY(details->text().contains("IKEv2 не использован: сервер не ответил"));
+        show("connected", {{"ip", "10.20.4.17"}, {"way", QJsonObject{{"type", "openconnect"}, {"automatic", true},
+            {"instead", "gateway-not-trusted"}, {"detail", "authority: CN=vpn.example.com / CN=Example CA"}}}});
+        QVERIFY2(details->text().endsWith("Кем выдан: CN=Example CA."), qPrintable(details->text()));
+        show("disconnected", {});
+        QVERIFY(details->text().isEmpty());
+
+        const QJsonObject way{{"type", "ikev2"}, {"automatic", false}};
+        show("connected", {{"ip", "10.20.4.17"}, {"cstp", "ESP:AES_GCM_16_256/NO_EXT_SEQ"}, {"way", way}});
+        QCOMPARE(button->text(), QString("IKEv2"));
+        QCOMPARE(details->text(), QString("IKEv2"));
+        QCOMPARE(window.findChild<QLabel*>("cipherCSTPLabel")->text(), QString("IPsec · AES-256-GCM"));
+        QCOMPARE(title->text(), QString("Подключено"));
+        show("connected", {{"ip", "10.20.4.17"}, {"way", way}, {"lost", true}});
+        QCOMPARE(title->text(), QString("Переподключение…"));
+        QVERIFY(window.findChild<QLabel*>("vpnPhaseLabel")->text().contains("связь восстанавливается"));
+        QCOMPARE(window.findChild<PowerButton*>("connectionButton")->toolTip(), QString("Отключиться"));
+        show("connected", {{"ip", "10.20.4.17"}, {"way", way}});
+        QCOMPARE(title->text(), QString("Подключено"));
+
+        // It does not come back. OpenConnect logs in while the old tunnel still
+        // stands; for the window all this is one connection.
+        const auto subtitle = [&] { return window.findChild<QLabel*>("vpnPhaseLabel")->text(); };
+        const QJsonObject trying{{"type", "ikev2"}, {"automatic", true}, {"trying", "openconnect"}};
+        show("connected", {{"ip", "10.20.4.17"}, {"cstp", "ESP:AES_GCM_16_256/NO_EXT_SEQ"}, {"way", trying}, {"lost", true}});
+        QCOMPARE(title->text(), QString("Переподключение…"));
+        QVERIFY(subtitle().contains("подключаем OpenConnect"));
+        QCOMPARE(button->text(), QString("IKEv2, выбран автоматически"));
+        QCOMPARE(window.findChild<QLabel*>("cipherCSTPLabel")->text(), QString("IPsec · AES-256-GCM"));
+        // It asks for something only a person knows. Nobody answers in time, and
+        // the question is void.
+        show("connected", {{"ip", "10.20.4.17"}, {"way", trying}, {"lost", true}, {"phase", "credentials"}});
+        QVERIFY2(subtitle().startsWith("Ожидание логина или пароля"), qPrintable(subtitle()));
+        // "No" is an answer to this question and not the end of the VPN.
+        window.m_userDisconnect = false;
+        window.handleAuthEvent({{"event", "auth"}, {"challenge", "c0de"}, {"title", "Код"}, {"label", "Code:"}, {"secret", true}});
+        QTRY_VERIFY(window.findChild<QDialog*>("secretPrompt") || window.m_authOpen > 0);
+        for (auto dialog : window.findChildren<QDialog*>()) if (dialog->isVisible()) dialog->reject();
+        QTRY_COMPARE(window.m_authOpen, 0);
+        QVERIFY(!window.m_userDisconnect);
+        QSignalSpy closed(&window, &MainWindow::cancelAuthDialogs);
+        show("connected", {{"ip", "10.20.4.17"}, {"way", QJsonObject{{"type", "ikev2"}, {"automatic", true}}}, {"lost", true}, {"phase", ""}});
+        QCOMPARE(closed.size(), 1);
+        QVERIFY(subtitle().contains("связь восстанавливается"));
+        // It takes long: said once, for whoever has closed the window.
+        QVERIFY(window.m_lostAt > 0);
+        window.m_lostAt -= 60000;
+        show("connected", {{"ip", "10.20.4.17"}, {"way", way}, {"lost", true}});
+        QCOMPARE(window.m_lostAt, -1);
+        show("connected", {{"ip", "10.20.4.17"}, {"way", way}, {"lost", true}});
+        QCOMPARE(window.m_lostAt, -1);
+        show("connected", {{"ip", "10.20.4.17"}, {"way", way}});
+        QCOMPARE(window.m_lostAt, 0);
+        QCOMPARE(closed.size(), 1);
+        // It is let in: what belonged to the old tunnel is gone at once.
+        const QJsonObject other{{"type", "openconnect"}, {"automatic", true}, {"instead", "lost"}};
+        show("connected", {{"way", other}, {"lost", true}});
+        QCOMPARE(title->text(), QString("Переподключение…"));
+        QVERIFY(subtitle().contains("подключаем OpenConnect"));
+        QCOMPARE(button->text(), QString("OpenConnect, выбран автоматически"));
+        QCOMPARE(window.findChild<QLabel*>("ipV4Label")->text(), QString());
+        QCOMPARE(window.findChild<QLabel*>("cipherCSTPLabel")->text(), QString());
+        show("connected", {{"ip", "10.30.0.9"}, {"dns", "10.30.0.1"}, {"cstp", "TLS 1.3 · AES-256-GCM"}, {"dtls", "DTLS 1.2"}, {"way", other}});
+        QCOMPARE(title->text(), QString("Подключено"));
+        QCOMPARE(window.findChild<QLabel*>("ipV4Label")->text(), QString("10.30.0.9"));
+        QCOMPARE(window.findChild<QLabel*>("dnsLabel")->text(), QString("10.30.0.1"));
+        QCOMPARE(window.findChild<QLabel*>("cipherCSTPLabel")->text(), QString("TLS 1.3 · AES-256-GCM"));
+        QCOMPARE(window.findChild<QLabel*>("cipherDTLSLabel")->text(), QString("DTLS 1.2"));
+        QVERIFY2(details->text().contains("связь по нему оборвалась"), qPrintable(details->text()));
+        // The fast channel went down: the counters say so, and the status that
+        // still has the text of the beginning does not bring it back.
+        window.statsChanged("1 MB", "2 MB", "");
+        show("connected", {{"ip", "10.30.0.9"}, {"dns", "10.30.0.1"}, {"cstp", "TLS 1.3 · AES-256-GCM"}, {"dtls", "DTLS 1.2"}, {"way", other}});
+        QCOMPARE(window.findChild<QLabel*>("cipherDTLSLabel")->text(), QString());
+
+        // The gateway answers, and the network drops the data.
+        show("connected", {{"ip", "10.20.4.17"}, {"way", way}, {"stalled", true}});
+        QCOMPARE(title->text(), QString("Данные не проходят"));
+        QVERIFY2(subtitle().contains("Данные по IKEv2 не приходят"), qPrintable(subtitle()));
+        show("connected", {{"ip", "10.20.4.17"}, {"way", trying}, {"stalled", true}, {"lost", true}});
+        QCOMPARE(title->text(), QString("Переподключение…"));
+        QVERIFY2(subtitle().contains("Данные по IKEv2 не проходят, подключаем OpenConnect"), qPrintable(subtitle()));
+        show("connected", {{"ip", "10.20.4.17"}, {"way", way}});
+        QCOMPARE(title->text(), QString("Подключено"));
+
+        // The engine is gone while it waited: a Connect like any other.
+        show("connecting", {{"way", other}});
+        QCOMPARE(title->text(), QString("Подключение…"));
+        QCOMPARE(window.findChild<QLabel*>("ipV4Label")->text(), QString());
+        QCOMPARE(window.findChild<QLabel*>("downloadLabel")->text(), QString());
+
+        // A service that knows nothing of it: the window says nothing of it.
+        show("connected", {{"ip", "10.20.4.17"}});
+        QVERIFY(button->isHidden()); QVERIFY(details->text().isEmpty());
+    }
+
+    void everyFailureOfIkev2IsExplainedInBothLanguages()
+    {
+        // Every code the engine and its session can end with, from the sources.
+        QSet<QString> codes;
+        const auto collect = [&](const QString& name, const QString& pattern) {
+            QFile file(QStringLiteral(OCGUI_SOURCE_DIR) + "/src/" + name); QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(name));
+            const QRegularExpression expression(pattern);
+            auto match = expression.globalMatch(QString::fromUtf8(file.readAll()));
+            while (match.hasNext()) codes << match.next().captured(1);
+        };
+        collect("Ikev2Session.cpp", "\\{\"([a-z0-9-]+)\", \"[A-Z]");
+        collect("Ikev2Session.cpp", "(?:code = |finish\\([^;]*, |impossible\\()\"([a-z0-9-]+)\"");
+        collect("ikev2/engine.c", "(?:code = |problem\\(|strcpy\\(engine\\.code[^\"]*)\"([a-z0-9-]+)\"");
+        collect("ikev2/engine.c", "\\? \"[a-z-]+\" : \"(not-connected|bad-networks|gateway-refused)\"");
+        collect("ikev2/main.c", "finish\\(\"([a-z0-9-]+)\"");
+        collect("NetworkService.cpp", "insert\\(\"instead\", \"([a-z-]+)\"");
+        collect("NetworkService.cpp", "(?:failed|otherwise)\\(\"([a-z0-9-]+)\"");
+        QVERIFY2(codes.size() >= 20 && codes.contains("not-connected"), qPrintable(QStringList(codes.values()).join(' ')));
+        // A fault of this program, and nothing anybody else could do about it.
+        const QSet<QString> ours{"internal", "no-authorities", "no-crypto", "bad-settings", "crashed", "not-started"};
+        QVERIFY(codes.contains("silent") && codes.contains("crashed") && codes.contains("network-settings"));
+        static const QRegularExpression russian("[А-Яа-я]");
+        const auto restore = qScopeGuard([] { Lang::setChoice("ru"); });
+        for (const auto& code : codes) {
+            if (code.startsWith("auth-")) continue; // the words of OpenConnect for the same thing
+            Lang::setChoice("ru");
+            const auto said = MainWindow::vpnEventText("ikev2-" + code, "message", {}), why = ConnectionWay::reason(code);
+            QVERIFY2(said.contains(russian) && said != "message", qPrintable(code));
+            QVERIFY2(why.contains(russian), qPrintable(code));
+            QVERIFY2(ours.contains(code) == why.contains("сбой в модуле приложения"), qPrintable(code + ": " + why));
+            Lang::setChoice("en");
+            QVERIFY2(!MainWindow::vpnEventText("ikev2-" + code, "message", {}).contains(russian), qPrintable(code));
+            QVERIFY2(!ConnectionWay::reason(code).contains(russian), qPrintable(code));
+        }
+        Lang::setChoice("ru");
+        // Whose certificate it was is said as well: that is what an administrator asks for.
+        const auto refused = MainWindow::vpnEventText("ikev2-gateway-not-trusted", {}, "authority: CN=vpn.example.com / CN=Example CA");
+        QVERIFY2(refused.contains("Пароль не отправлялся") && refused.contains("Кем выдан: CN=Example CA"), qPrintable(refused));
+        QVERIFY(MainWindow::vpnEventText("auth-refused", "VPN authentication did not complete.", {}).contains("Вход в VPN не завершён"));
+        QCOMPARE(ConnectionWay::cipher("ESP:AES_CBC_256/HMAC_SHA2_256_128/NO_EXT_SEQ"), QString("IPsec · AES-256-CBC · SHA-256"));
+        QCOMPARE(ConnectionWay::cipher("ESP:CHACHA20_POLY1305/NO_EXT_SEQ"), QString("IPsec · ChaCha20-Poly1305"));
+    }
+
+    void aNewServerFindsTheWayByItself()
+    {
+        OcSettings settings;
+        const auto remove = qScopeGuard([&] { settings.remove("server:new.example.com"); settings.remove("server:second.example.com"); });
+        {
+            NewProfileDialog dialog;
+            auto types = dialog.findChild<QComboBox*>("protocolComboBox");
+            QCOMPARE(types->currentText(), QString("Автоматически (рекомендуется)"));
+            QCOMPARE(types->itemText(1), QString("IKEv2")); QVERIFY(types->itemText(2).startsWith("OpenConnect"));
+            QVERIFY(types->findText("GlobalProtect", Qt::MatchContains) > 2);
+            QCOMPARE(types->findText("AnyConnect", Qt::MatchContains), 2); // once, not under two names
+            QCOMPARE(types->findText("AnyConnect or", Qt::MatchContains), -1);
+            dialog.findChild<QLineEdit*>("lineEditGateway")->setText("new.example.com");
+            QVERIFY(QMetaObject::invokeMethod(&dialog, "on_buttonBox_accepted"));
+        }
+        settings.sync();
+        QCOMPARE(settings.value("server:new.example.com/protocol-name").toString(), QString("auto"));
+        ServerSettingsDialog dialog({});
+        dialog.findChild<QLineEdit*>("gatewayEdit")->setText("second.example.com");
+        dialog.save();
+        settings.sync();
+        QCOMPARE(settings.value("server:second.example.com/protocol-name").toString(), QString("auto"));
+        // A type nobody knows is read as before, not turned into another way.
+        StoredServer odd; QString name = "new.example.com";
+        settings.setValue("server:new.example.com/protocol-name", "no-such-type"); settings.sync();
+        ServerSettingsDialog old(name);
+        QVERIFY(old.findChild<QComboBox*>("protocolComboBox")->currentText().startsWith("OpenConnect"));
+    }
+
+    void onlyTheSettingsOfTheChosenTypeAreShown()
+    {
+        OcSettings settings;
+        const auto remove = qScopeGuard([&] { settings.remove("server:Kinds"); });
+        settings.setValue("server:Kinds/server", "https://vpn.example.com"); settings.setValue("server:Kinds/protocol-name", "auto");
+        settings.setValue("server:Kinds/option-sni", "front.example.com"); settings.sync();
+        ServerSettingsDialog dialog("Kinds");
+        dialog.show();
+        auto tabs = dialog.findChild<QTabWidget*>("serverSettingsTabs");
+        auto type = dialog.findChild<QComboBox*>("protocolComboBox");
+        const auto shown = [&] {
+            QStringList pages;
+            for (int i = 0; i < tabs->count(); ++i) if (tabs->isTabVisible(i)) pages << tabs->tabText(i);
+            return pages;
+        };
+        const auto has = [&](const char* name) { return dialog.findChild<QWidget*>(name)->isVisibleTo(tabs->widget(tabs->currentIndex())); };
+        const auto page = [&](const QString& name) { for (int i = 0; i < tabs->count(); ++i) if (tabs->tabText(i) == name) tabs->setCurrentIndex(i); };
+        QCOMPARE(shown().size(), 6);
+        page("Шифрование"); QVERIFY(has("option_ikev2Name")); QVERIFY(has("tls12OnlyBox")); QVERIFY(has("option_pfs"));
+        type->setCurrentIndex(type->findText("IKEv2"));
+        QCOMPARE(shown(), (QStringList{"Основное", "Сеть", "Шифрование"}));
+        QVERIFY(has("option_ikev2Name")); QVERIFY(!has("tls12OnlyBox")); QVERIFY(!has("option_pfs"));
+        page("Сеть"); QVERIFY(has("option_mtu")); QVERIFY(!has("option_baseMtu"));
+        page("Основное"); QVERIFY(has("usernameEdit")); QVERIFY(!has("groupnameEdit"));
+        type->setCurrentIndex(2);
+        QCOMPARE(shown().size(), 6);
+        page("Шифрование"); QVERIFY(!has("option_ikev2Name")); QVERIFY(has("tls12OnlyBox"));
+
+        // Hidden is not forgotten.
+        type->setCurrentIndex(type->findText("IKEv2"));
+        dialog.findChild<QLineEdit*>("option_ikev2Name")->setText("gw.example.com");
+        dialog.save();
+        settings.sync();
+        QCOMPARE(settings.value("server:Kinds/protocol-name").toString(), QString("ikev2"));
+        QCOMPARE(settings.value("server:Kinds/option-ikev2Name").toString(), QString("gw.example.com"));
+        QCOMPARE(settings.value("server:Kinds/option-sni").toString(), QString("front.example.com"));
+    }
+
+    // The question of IKEv2 names the server instead of "Password:"; the
+    // remembered password answers it all the same, and a refusal forgets it.
+    void aRememberedPasswordAnswersIkev2AsWell()
+    {
+        SignInRig rig;
+        rig.addServer("Both ways", "https://vpn.example.com", "user-1");
+        QVERIFY(StoredServer::change_protocol("Both ways", "auto"));
+        QVERIFY(rig.begin());
+        QVERIFY(rig.connectTo("Both ways"));
+        auto first = rig.askPassword("vpn.example.com");
+        QVERIFY(rig.typeSecret("secret-1", true));
+        QTRY_VERIFY(first.isFinished()); QCOMPARE(first.result(), SignInRig::Answer(true, "secret-1"));
+        QVERIFY(rig.connected());
+        QTRY_COMPARE(rig.stored("vpn.example.com", 443, "user-1"), QString("secret-1"));
+        QVERIFY(rig.disconnect());
+
+        QVERIFY(rig.connectTo("Both ways"));
+        auto second = rig.askPassword("vpn.example.com");
+        QTRY_VERIFY(second.isFinished()); QCOMPARE(second.result(), SignInRig::Answer(true, "secret-1"));
+        // It was not the one: the service asks for both again.
+        auto name = rig.askLogin();
+        QVERIFY(rig.typeLogin("user-1"));
+        QTRY_VERIFY(name.isFinished());
+        auto third = rig.askPassword("vpn.example.com");
+        QVERIFY(rig.waitSecretPrompt());
+        QTRY_COMPARE(rig.stored("vpn.example.com", 443, "user-1"), QString());
+        QVERIFY(rig.typeSecret("secret-2"));
+        QTRY_VERIFY(third.isFinished()); QCOMPARE(third.result(), SignInRig::Answer(true, "secret-2"));
     }
 };
 

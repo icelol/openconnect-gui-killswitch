@@ -9,6 +9,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -16,7 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 @unittest.skipUnless(sys.platform == "darwin", "requires macOS plutil")
 class RecoveryScriptTest(unittest.TestCase):
-    def run_recovery(self, state, boot, *, release_failure=False, clear_failure=False):
+    def run_recovery(self, state, boot, *, release_failure=False, clear_failure=False, office=(), service=False, break_command="", copies=0):
         sandbox = tempfile.TemporaryDirectory(prefix="ocgui-recovery-test-")
         self.addCleanup(sandbox.cleanup)
         base = pathlib.Path(sandbox.name)
@@ -26,11 +27,20 @@ class RecoveryScriptTest(unittest.TestCase):
         runtime.mkdir()
         (runtime / "state.json").write_text(state)
         (support / "boot.json").write_text(boot)
+        for name in office:
+            (support / name).write_text("{}")
+        # Set aside by earlier repairs, the first one longest ago.
+        for number in range(copies):
+            for folder, name in ((support, "boot.json"), (runtime, "state.json")):
+                (folder / f"{name}.corrupt.{'zyxwvu'[number] * 6}").write_text(f"earlier {number}")
+            time.sleep(0.02)
         calls = base / "calls.jsonl"
         stub = base / "fake-system"
         stub.write_text("#!/usr/bin/env python3\n" +
-            "import json,sys\n" +
+            "import json,os,sys\n" +
             f"with open({str(calls)!r},'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n" +
+            # What the service finds when it is started again.
+            f"if 'bootstrap' in sys.argv: open({str(base / 'found')!r},'w').write(' '.join(sorted(os.listdir({str(support)!r}))))\n" +
             f"sys.exit(1 if ({release_failure!r} and '-X' in sys.argv) or " +
             f"({clear_failure!r} and '-f' in sys.argv) else 0)\n")
         stub.chmod(0o700)
@@ -40,9 +50,15 @@ class RecoveryScriptTest(unittest.TestCase):
         script = script.replace(marker, "if false; then")
         script = script.replace("/Library/Application Support/OpenConnect-GUI-KillSwitch", str(support))
         script = script.replace("/var/run/openconnect-gui-killswitch", str(runtime))
-        script = script.replace("/Library/LaunchDaemons/net.openconnect-vpn.killswitch.service.plist", str(base / "absent-daemon"))
-        for command in ("/bin/launchctl", "/usr/bin/killall", "/sbin/pfctl"):
+        script = script.replace("/Library/LaunchDaemons/net.openconnect-vpn.killswitch.service.plist", str(base / "daemon"))
+        script = script.replace("/Library/PrivilegedHelperTools/OpenConnect-KillSwitch/Runtime.app/Contents/MacOS/OpenConnect-GUI-KillSwitch", str(stub))
+        if service:
+            (base / "daemon").write_text("")
+        for command in ("/bin/launchctl", "/usr/bin/killall", "/sbin/pfctl", "/usr/sbin/chown"):
             script = script.replace(command, str(stub))
+        if break_command:
+            self.assertIn(break_command, script)
+            script = script.replace(break_command, "/usr/bin/false")
         copied = base / "recover.sh"
         copied.write_text(script)
         result = subprocess.run(["/bin/sh", str(copied)], capture_output=True, text=True, timeout=5)
@@ -62,6 +78,17 @@ class RecoveryScriptTest(unittest.TestCase):
         self.assertTrue(list(support.glob("boot.json.corrupt.*")))
         self.assertTrue(list(runtime.glob("state.json.corrupt.*")))
         self.assertFalse(any("-X" in args for args in calls))
+
+    def test_of_files_damaged_again_and_again_three_copies_stay(self):
+        result, support, runtime, _ = self.run_recovery('{"token":', '{"enabled":', copies=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for folder, name, damaged in ((support, "boot.json", '{"enabled":'), (runtime, "state.json", '{"token":')):
+            kept = sorted(copy.read_text() for copy in folder.glob(name + ".corrupt.*"))
+            self.assertEqual(kept, sorted(["earlier 3", "earlier 4", damaged]))
+        # Fewer than that are all kept.
+        result, support, runtime, _ = self.run_recovery('{"token":', '{"enabled":', copies=2)
+        self.assertEqual(len(list(support.glob("boot.json.corrupt.*"))), 3)
+        self.assertEqual(len(list(runtime.glob("state.json.corrupt.*"))), 3)
 
     def test_valid_boot_policy_is_not_treated_as_damaged(self):
         # "plutil -lint" rejects JSON, so every healthy file used to be moved
@@ -102,6 +129,42 @@ class RecoveryScriptTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue((runtime / "state.json").exists())
         self.assertFalse(json.loads((support / "boot.json").read_text())["enabled"])
+
+    # Blocking outside the office closes by itself: without this note it would
+    # do so again as soon as the service runs.
+    def test_recovery_pauses_blocking_outside_the_office_for_a_day(self):
+        for office in (["office.json"], ["office-state.json", "office-suspended"]):
+            with self.subTest(office=office):
+                before = int(time.time())
+                result, support, _, calls = self.run_recovery('{"schema":1,"token":"123"}', '{}', office=office, service=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                note = support / "office-suspended"
+                text = note.read_text()
+                self.assertRegex(text, r"\A[0-9]+\n\Z")
+                self.assertTrue(before + 86400 <= int(text) <= time.time() + 86400, text)
+                self.assertEqual(note.stat().st_mode & 0o777, 0o600)
+                self.assertTrue(any(args[0] == "root:wheel" and ".office-suspended." in args[1] for args in calls))
+                self.assertEqual(list(support.glob(".office-suspended.*")), [])
+                self.assertIn("office-suspended", (support.parent / "found").read_text().split())
+                self.assertIn("paused for 24 hours", result.stdout)
+
+    def test_without_the_mode_nothing_is_paused(self):
+        result, support, _, _ = self.run_recovery('{"schema":1,"token":"123"}', '{}', service=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((support / "office-suspended").exists())
+        self.assertNotIn("office", result.stdout)
+
+    def test_service_stays_stopped_when_the_pause_cannot_be_saved(self):
+        for command in ("/bin/date", '/usr/bin/mktemp "$support/.office-suspended.XXXXXX"', '/bin/mv -f "$temporary" "$suspended"'):
+            with self.subTest(command=command):
+                result, support, _, calls = self.run_recovery('{"schema":1,"token":"123"}', '{}', office=["office.json"],
+                                                              service=True, break_command=command)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((support / "office-suspended").exists())
+                self.assertEqual(list(support.glob(".office-suspended.*")), [])
+                self.assertFalse(any("bootstrap" in args for args in calls))
+                # The network is open all the same.
+                self.assertIn(["-a", "com.apple/000.openconnect-gui-killswitch", "-f", "/dev/null"], calls)
 
     def test_failed_rule_removal_never_releases_reference(self):
         result, _, runtime, calls = self.run_recovery('{"schema":1,"token":"123"}', '{}', clear_failure=True)

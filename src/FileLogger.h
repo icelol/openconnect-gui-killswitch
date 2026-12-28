@@ -13,9 +13,13 @@ public:
     explicit FileLogger(QObject* parent = nullptr,
         const QString& logPath = {},
         const size_t logSize = 1024 * 1024,
-        const size_t logCount = 5);
+        const size_t logCount = 2);
     ~FileLogger();
     bool available() const { return bool(m_logger); }
+    // The log of this person: where it lies, and the file that is written now
+    // with the one before it, the older first.
+    static QString systemDirectory();
+    static QStringList newestFiles(const QString& directory = systemDirectory());
     FileLogger(const FileLogger&) = delete;
     FileLogger& operator=(const FileLogger&) = delete;
     FileLogger(FileLogger&&) = delete;

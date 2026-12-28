@@ -20,40 +20,6 @@
       <enum>QFormLayout::ExpandingFieldsGrow</enum>
      </property>
      <item row="0" column="0">
-      <widget class="QLabel" name="labelName">
-       <property name="text">
-        <string>Name</string>
-       </property>
-       <property name="buddy">
-        <cstring>lineEditName</cstring>
-       </property>
-      </widget>
-     </item>
-     <item row="0" column="1">
-      <layout class="QHBoxLayout" name="horizontalLayout">
-       <item>
-        <widget class="QLineEdit" name="lineEditName">
-         <property name="enabled">
-          <bool>false</bool>
-         </property>
-         <property name="toolTip">
-          <string>This is a friendly name to distinguish the connection</string>
-         </property>
-         <property name="placeholderText">
-          <string>User friendly unique connection name</string>
-         </property>
-        </widget>
-       </item>
-       <item>
-        <widget class="QCheckBox" name="checkBoxCustomize">
-         <property name="text">
-          <string>&amp;Customize</string>
-         </property>
-        </widget>
-       </item>
-      </layout>
-     </item>
-     <item row="1" column="0">
       <widget class="QLabel" name="labelGateway">
        <property name="text">
         <string>Gateway</string>
@@ -63,7 +29,7 @@
        </property>
       </widget>
      </item>
-     <item row="1" column="1">
+     <item row="0" column="1">
       <widget class="QLineEdit" name="lineEditGateway">
        <property name="toolTip">
         <string>Specify the hostname to connect to; a port may be specified after the host separated with a colon ':'</string>
@@ -75,6 +41,19 @@
         <bool>true</bool>
        </property>
       </widget>
+     </item>
+     <item row="1" column="0">
+      <widget class="QLabel" name="labelName">
+       <property name="text">
+        <string>Name</string>
+       </property>
+       <property name="buddy">
+        <cstring>lineEditName</cstring>
+       </property>
+      </widget>
+     </item>
+     <item row="1" column="1">
+      <widget class="QLineEdit" name="lineEditName"/>
      </item>
      <item row="2" column="0">
       <widget class="QLabel" name="protocolLabel">
@@ -112,6 +91,13 @@
     </spacer>
    </item>
    <item>
+    <widget class="QLabel" name="labelProblem">
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+    </widget>
+   </item>
+   <item>
     <widget class="QLabel" name="labelNote">
      <property name="font">
       <font>
@@ -137,9 +123,8 @@
  </widget>
  <tabstops>
   <tabstop>lineEditGateway</tabstop>
-  <tabstop>protocolComboBox</tabstop>
-  <tabstop>checkBoxCustomize</tabstop>
   <tabstop>lineEditName</tabstop>
+  <tabstop>protocolComboBox</tabstop>
  </tabstops>
  <resources/>
  <connections>
@@ -172,22 +157,6 @@
     <hint type="destinationlabel">
      <x>286</x>
      <y>144</y>
-    </hint>
-   </hints>
-  </connection>
-  <connection>
-   <sender>checkBoxCustomize</sender>
-   <signal>toggled(bool)</signal>
-   <receiver>lineEditName</receiver>
-   <slot>setEnabled(bool)</slot>
-   <hints>
-    <hint type="sourcelabel">
-     <x>429</x>
-     <y>12</y>
-    </hint>
-    <hint type="destinationlabel">
-     <x>296</x>
-     <y>18</y>
     </hint>
    </hints>
   </connection>

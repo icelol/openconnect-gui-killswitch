@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include "OfficeTypes.h"
 #include <QMutex>
 #include <QStringList>
 #include <QUrl>
@@ -37,6 +38,13 @@ public:
         QString ipv4;
         QString ipv6;
         QList<Endpoint> sessionEndpoints;
+        // An IKEv2 session is being made or is up: its engine may reach the
+        // pinned IPv4 addresses on UDP 500 and 4500. Never part of what is
+        // kept for the next start.
+        bool ike = false;
+        // Blocking outside the office: what the block lets through besides
+        // the VPN (setAccess()). Empty in the two older modes.
+        Office::Access access;
     };
     using StatePruner = std::function<bool(const Policy&, bool, QString&)>;
     using DnsLookup = std::function<QStringList(const QString&, const QStringList&, QString&)>;
@@ -50,6 +58,7 @@ public:
     // cannot be reached either). It holds for as long as its condition does.
     struct GatewayStatus {
         QString host;
+        quint16 port = 443;
         int pinned = 0;
         QString notice;
         QString noticeDetail;
@@ -122,7 +131,42 @@ public:
     bool attachTunnel(const QString& name, const QString& ipv4,
         const QString& ipv6, QString& error);
     bool allowDtlsPort(quint16 port, QString& error);
+    // For the session that begins now, until lockTunnel(). Also remembered
+    // for a block that is loaded while it runs.
+    bool allowIke(QString& error, bool on = true);
     bool lockTunnel(QString& error);
+
+    // Blocking outside the office. The decision is made elsewhere
+    // (OfficeMode); these three only put it into the firewall.
+    //
+    // What the block lets through besides the VPN. Remembered in any case and
+    // part of every policy loaded from now on, a restored one included. While
+    // the block is loaded it is applied at once, and nothing is touched when
+    // the rules would stay the same. Exceptions that are taken away are gone
+    // when it returns true. A failure leaves the block loaded.
+    bool setAccess(const Office::Access& access, QString& error);
+    Office::Access access() const;
+    // Loads the block without asking any name server: with the addresses
+    // remembered for this gateway, or with none (the name is then resolved
+    // under the block by the next Connect). An empty gateway keeps the one that
+    // is saved. A running session and its tunnel are kept like in arm(). Does
+    // nothing when that block is loaded already. A failure leaves the saved
+    // intent ON and never records OFF: the caller tries again.
+    bool blockNow(const QUrl& gateway, QString& error);
+    // Resolves the gateway with the ordinary resolver of the system while the
+    // computer is open (no block, or one that lets an office through) and
+    // saves the addresses for the time outside, without changing whether the
+    // block is wanted. Under a loaded block the pinned addresses are exchanged
+    // in place; the one a session uses stays first. Without an answer nothing
+    // changes. Does nothing while the network is closed. Holds no lock during
+    // the lookup.
+    bool rememberGateway(const QUrl& gateway, QString& error);
+    // Under a loaded block: the addresses of a name that is not the gateway's,
+    // through the same short exception for this service and the name servers
+    // that Connect uses. Nothing of it is kept. No address is no error; false:
+    // it is not certain that the exception is gone, and the caller has the
+    // block loaded again. Asks nobody while there is no block.
+    bool lookUp(const QString& host, QStringList& addresses, QString& error);
     bool disable(QString& error);
     bool verify(QString& error);
     bool verifySavedState(QString& error);
@@ -146,8 +190,27 @@ private:
 #ifdef Q_OS_WIN
     struct WindowsState;
     std::unique_ptr<WindowsState> m_windows;
+    bool enforceUnlocked(QString& error); // the part of apply() after saving
     bool armRequested(const QUrl& gateway, QString& error, QString* code);
     bool saveIntent(bool enabled, QString& error);
+#else
+    friend class MacOfficeGuardTest;
+    // The end of rules(): what is open for the office, then the block itself.
+    static QString officeRules(const Office::Access& access, bool tagged = true);
+    void wantUnlocked(const Office::Access& access);
+    // The loaded rules hold the exceptions of the last setAccess() already.
+    bool sameAccessUnlocked() const;
+    bool lockedElsewhere(const std::unique_ptr<QLockFile>& lock) const;
+    // The work behind apply(). "mustLoad" is for blockNow() and setAccess():
+    // it says whether these rules are in force and leaves the saved intent
+    // alone. A journal that cannot be written and foreign rules do not stop it.
+    bool install(Policy next, bool mustLoad, QString& error);
+    bool loadedUnlocked(QString& error);
+    Policy knownPolicyUnlocked(const QString& host, quint16 port);
+    void keepSessionUnlocked(Policy& next) const;
+    // Set for the installer, which cannot know what the office is: the
+    // exceptions that are loaded stay as they are until the service starts.
+    bool m_adoptAccess = false;
 #endif
     Result run(const QStringList& args, const QByteArray& input = {});
     bool checkEnvironment(QString& error);
@@ -189,6 +252,7 @@ private:
     mutable QMutex m_statusMutex;
     GatewayStatus m_status;
     QStringList m_dnsServers;
+    Office::Access m_access; // injected into every policy by apply()
     QString m_statePath;
     QString m_bootPath;
     mutable QMutex m_mutex;

@@ -32,6 +32,10 @@
 	<string>NSApplication</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>The report for support is saved to the desktop. — Отчёт для поддержки сохраняется на рабочий стол.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>“Check now” in the settings asks the name servers of the office network. — «Проверить сейчас» в настройках спрашивает DNS-серверы офисной сети.</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>${CMAKE_OSX_DEPLOYMENT_TARGET}</string>
 </dict>

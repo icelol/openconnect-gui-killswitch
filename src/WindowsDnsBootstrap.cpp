@@ -88,6 +88,23 @@ QByteArray query(const QString& host, quint16 type, quint16 id)
     append(data, 1);
     return data;
 }
+// A complete reply to this very question that carries no address: the name has
+// no record of this type, or does not exist. It settles the question as well
+// as an address does. An error of the server (SERVFAIL, REFUSED) does not: the
+// same server may still answer, and so may another one.
+bool saysNoAddress(const QByteArray& wire, quint16 id, const QString& host, quint16 type)
+{
+    if (wire.size() < 12 || wire.size() > 8192 || word(wire, 0) != id || word(wire, 4) != 1)
+        return false;
+    const auto flags = word(wire, 2);
+    const auto code = flags & 0x0f;
+    if ((flags & 0xf800) != 0x8000 || flags & 0x0200 || (code != 0 && code != 3))
+        return false;
+    int at = 12;
+    QString question;
+    return name(wire, at, question) && question == QString::fromLatin1(QUrl::toAce(host)).toLower()
+        && at + 4 <= wire.size() && word(wire, at) == type && word(wire, at + 2) == 1;
+}
 int remaining(const QElapsedTimer& timer, int timeoutMs, int maximum)
 {
     return int(qMax<qint64>(0, qMin<qint64>(maximum, qint64(timeoutMs) - timer.elapsed())));
@@ -143,7 +160,10 @@ QStringList WindowsDnsBootstrap::systemServers()
     }
     if (result != NO_ERROR)
         return {};
-    QStringList addresses;
+    // fec0:0:0:ffff::1 to ::3 is what Windows lists for an adapter that has
+    // IPv6 but was given no DNS server for it. Hardly anybody answers there,
+    // and only the first few servers are asked: such addresses go last.
+    QStringList addresses, unlikely;
     for (auto adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(data.data()); adapter; adapter = adapter->Next) {
         if (adapter->OperStatus != IfOperStatusUp)
             continue;
@@ -162,17 +182,18 @@ QStringList WindowsDnsBootstrap::systemServers()
                 if (v6->sin6_scope_id)
                     ip.setScopeId(QString::number(v6->sin6_scope_id));
             }
-            if (!ip.isNull() && !ip.isMulticast() && !addresses.contains(ip.toString()))
-                addresses << ip.toString();
-            if (addresses.size() == 8)
-                return addresses;
+            auto& list = ip.isSiteLocal() ? unlikely : addresses;
+            if (!ip.isNull() && !ip.isMulticast() && !list.contains(ip.toString()))
+                list << ip.toString();
         }
     }
-    return addresses;
+    return (addresses + unlikely).mid(0, 8);
 #else
     return {}; // Parser tests are portable; Windows owns resolver discovery.
 #endif
 }
+
+QByteArray WindowsDnsBootstrap::question(const QString& host, quint16 type, quint16 id) { return query(host, type, id); }
 
 QStringList WindowsDnsBootstrap::response(const QByteArray& wire, quint16 id, const QString& host, quint16 type, bool& truncated)
 {
@@ -192,7 +213,8 @@ QStringList WindowsDnsBootstrap::response(const QByteArray& wire, quint16 id, co
     if (count > 128)
         return {};
     struct Record {
-        QString owner, target, address;
+        QString owner, target, address, text;
+        bool hasText = false;
     };
     QList<Record> records;
     for (int index = 0; index < count; ++index) {
@@ -215,6 +237,18 @@ QStringList WindowsDnsBootstrap::response(const QByteArray& wire, quint16 id, co
             Q_IPV6ADDR address;
             std::memcpy(address.c, wire.constData() + at, 16);
             record.address = QHostAddress(address).toString();
+        } else if (cls == 1 && kind == type && kind == 16) {
+            // In pieces of up to 255 bytes, each behind its length.
+            QByteArray text;
+            for (int piece = at; piece < at + length;) {
+                const int size = uchar(wire.at(piece++));
+                if (piece + size > at + length)
+                    return {};
+                text += wire.mid(piece, size);
+                piece += size;
+            }
+            record.text = QString::fromUtf8(text);
+            record.hasText = true;
         }
         records << record;
         at += length;
@@ -230,6 +264,8 @@ QStringList WindowsDnsBootstrap::response(const QByteArray& wire, quint16 id, co
     }
     QStringList result;
     for (const auto& record : records) {
+        if (record.hasText && aliases.contains(record.owner))
+            result << record.text;
         QHostAddress ip(record.address);
         if (aliases.contains(record.owner) && !ip.isNull() && !ip.isLoopback() && !ip.isMulticast())
             result << ip.toString();
@@ -253,7 +289,7 @@ QStringList WindowsDnsBootstrap::lookupWithDeadline(const QString& host, const Q
         quint16 id, type;
         QByteArray request;
         std::unique_ptr<QUdpSocket> socket;
-        bool done = false;
+        bool done = false, gave = false;
     };
     std::vector<Pending> pending;
     for (const auto& value : servers.mid(0, 4))
@@ -273,10 +309,22 @@ QStringList WindowsDnsBootstrap::lookupWithDeadline(const QString& host, const Q
                 continue;
             pending.push_back(std::move(item));
         }
+    // An address is enough to connect. The server that gave it has said all it
+    // knows once its other question is settled too; servers that have not
+    // answered by then get a moment, not the whole budget. Waiting for all of
+    // them made every "on" of the block take 2.5 seconds: a VPN server without
+    // an IPv6 address was reason enough.
+    constexpr int graceMs = 250;
+    qint64 graceUntil = -1;
+    bool complete = false;
     QStringList addresses;
-    while (remaining(timer, timeoutMs, timeoutMs)) {
+    while (!complete && remaining(timer, timeoutMs, timeoutMs)) {
+        if (graceUntil >= 0 && timer.elapsed() >= graceUntil)
+            break;
         bool unfinished = false;
         for (auto& item : pending) {
+            if (complete)
+                break;
             if (item.done || !remaining(timer, timeoutMs, timeoutMs))
                 continue;
             unfinished = true;
@@ -297,9 +345,19 @@ QStringList WindowsDnsBootstrap::lookupWithDeadline(const QString& host, const Q
                 }
                 if (!found.isEmpty()) {
                     addresses << found;
+                    item.done = item.gave = true;
+                    if (graceUntil < 0)
+                        graceUntil = timer.elapsed() + graceMs;
+                } else if (!truncated && saysNoAddress(datagram.data(), item.id, host, item.type))
                     item.done = true;
-                }
             }
+            bool gave = false, settled = true;
+            for (const auto& other : pending)
+                if (other.server == item.server) {
+                    gave |= other.gave;
+                    settled &= other.done;
+                }
+            complete |= gave && settled;
         }
         if (!unfinished)
             break;

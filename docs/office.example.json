@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "version": 1,
+  "dns": ["10.20.0.2", "10.30.0.2"],
+  "records": [
+    "intranet.example.com A 10.20.0.80",
+    "office-check.example.com TXT this is the office"
+  ],
+  "networks": ["10.20.0.0/16", "10.30.0.0/16"],
+  "rememberDays": 7,
+  "mode": "outside",
+  "method": "exception",
+  "observe": true,
+  "locked": false,
+  "portalCheck": true,
+  "localNetwork": true,
+  "logs": {"url": "https://logs.example.com/upload", "everyHours": 2, "user": true}
+}

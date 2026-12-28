@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "NetworkClient.h"
 #include "NetworkService.h"
+#include <QDateTime>
 #include <QJsonDocument>
 #include <QCoreApplication>
 #include <cstdio>
@@ -46,10 +47,13 @@ NetworkClient::NetworkClient(QObject* parent, QString socketPath, uint expectedU
         emit healthChanged(false, -1);
         m_retry.start();
     });
-    connect(&m_socket, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError) {
+    connect(&m_socket, &QLocalSocket::errorOccurred, this, [this](QLocalSocket::LocalSocketError reason) {
         m_authenticated = false;
         emit healthChanged(false, -1);
-        emit unavailable("Системная служба недоступна. Установите обновление приложения.");
+        // The service is there and does not open to this account.
+        emit unavailable(reason == QLocalSocket::SocketAccessError
+            ? "На этом компьютере программой управляют из другой учётной записи. Так настроил администратор."
+            : "Системная служба недоступна. Установите обновление приложения.");
         if (!m_retry.isActive()) m_retry.start();
     });
 }
@@ -188,6 +192,10 @@ int disableNetworkServiceProtection(int argc, char** argv)
             && !firewall.value("busy").toBool() && !firewall.value("requested").toBool()
             && !firewall.value("armed").toBool() && firewall.value("verified").toBool()) {
             std::printf("PASS: OpenConnect blocking is OFF. Other applications' firewall rules were retained.\n");
+            const auto office = state.value("office").toObject();
+            if (office.value("place").toString() == QLatin1String("opened"))
+                std::printf("The mode \"outside the office\" comes back by itself at %s.\n",
+                    qPrintable(QDateTime::fromSecsSinceEpoch(qint64(office.value("until").toDouble())).toString("dd.MM.yyyy HH:mm")));
             app.exit(0);
         }
     });

@@ -20,17 +20,24 @@
 
 #include "common.h"
 #include "config.h"
+#include "dialog/Appearance.h"
 #include "dialog/Motion.h"
 #include "dialog/MyInputDialog.h"
 #include "dialog/mainwindow.h"
 #include "openconnect-gui.h"
 
+#include "DiskLimits.h"
 #include "FileLogger.h"
 #include "logger.h"
 #include "MacBootGuard.h"
+#ifdef Q_OS_MACOS
+#include "MacRelaunch.h"
+#endif
 #include "NetworkService.h"
 #include "NetworkClient.h"
+#include "OfficeTool.h"
 #include "SecretStore.h"
+#include "ServiceUsers.h"
 #ifdef Q_OS_WIN
 #include "WindowsSystemService.h"
 #endif
@@ -45,11 +52,13 @@ extern "C" {
 #endif
 #include <QCommandLineParser>
 #include <QStyleHints>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <OcSettings.h>
 #include <QtSingleApplication>
 #ifdef Q_OS_WIN
 #include <QWinEventNotifier>
+#include <windows.h>
 #endif
 
 #ifdef __MACH__
@@ -132,6 +141,25 @@ public:
         done(SecretStore::Result::Unavailable, {}, {});
     }
 };
+
+// Pictures are also made where the platform has one appearance only (the
+// "offscreen" one of the tests): the other one gets about the colours macOS
+// would give it, or a dark picture would show the light window.
+QPalette previewPalette(bool dark)
+{
+    const QColor window(dark ? "#292a2d" : "#ececec"), text(dark ? "#e4e5e8" : "#1d1d1f");
+    QPalette palette(text, window, window.lighter(110), window.darker(160), window.darker(140), text,
+        dark ? QColor("#1c1d20") : QColor(Qt::white));
+    palette.setColor(QPalette::Button, dark ? QColor("#47484d") : QColor("#ffffff"));
+    palette.setColor(QPalette::Midlight, window.lighter(dark ? 135 : 104));
+    palette.setColor(QPalette::Highlight, QColor("#1f6feb"));
+    palette.setColor(QPalette::HighlightedText, Qt::white);
+    palette.setColor(QPalette::Link, dark ? QColor("#4a9eff") : QColor("#0068da"));
+    palette.setColor(QPalette::PlaceholderText, dark ? QColor("#8b8d93") : QColor("#8e8e93"));
+    for (const auto role : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText})
+        palette.setColor(QPalette::Disabled, role, dark ? QColor("#7d7f85") : QColor("#9a9a9e"));
+    return palette;
+}
 }
 
 int main(int argc, char* argv[])
@@ -159,6 +187,9 @@ int main(int argc, char* argv[])
         if (arg == "--service-ready") return queryNetworkServiceStatus(argc, argv, false);
         if (arg == "--service-disable") return disableNetworkServiceProtection(argc, argv);
         if (arg == "--network-service") return runNetworkService(argc, argv);
+        // office.json and the check servers, for administrators and installers.
+        if (arg.startsWith("--office-")) return runOfficeTool(argc, argv);
+        if (arg == "--service-users") return runServiceUsersTool(argc, argv);
 #ifndef Q_OS_WIN
         if (arg == "--boot-guard" || arg == "--prepare-boot" || arg == "--check-boot"
             || arg == "--check-tun" || arg == "--verify-guard" || arg == "--check-storage" || arg == "--check-pf-abi"
@@ -174,8 +205,16 @@ int main(int argc, char* argv[])
 #endif
     bool haveTray = false;
     bool preview = false;
-    for (int i = 1; i < argc; ++i)
-        preview |= QString::fromLocal8Bit(argv[i]) == "--preview";
+    // Started by the login item (the Run entry of the Windows installer, the
+    // LaunchAgent on macOS), or as the icon alone by a silent update: not by a
+    // person who wants to see the window.
+    bool atSignIn = false, iconOnly = false;
+    for (int i = 1; i < argc; ++i) {
+        const auto arg = QString::fromLocal8Bit(argv[i]);
+        preview |= arg == "--preview";
+        atSignIn |= arg == "--autostart";
+        iconOnly |= arg == "--tray";
+    }
 
     qputenv("LOG2FILE", "1");
 
@@ -192,12 +231,22 @@ int main(int argc, char* argv[])
     // can reach a saved password.
     if (preview) SecretStore::setBackendForTests(std::make_shared<NoSecretStore>());
     if (app.isRunning() && !preview) {
+        // A running copy comes forward when a person starts the application
+        // again. The login item asks for nothing: it only wants it to run.
 #ifdef Q_OS_MACOS
-        app.sendMessage("Wake up!");
+        if (!atSignIn && !iconOnly) app.sendMessage("Wake up!");
         return 0;
 #else
         OcSettings settings;
         if (settings.value("Settings/singleInstanceMode", true).toBool()) {
+            if (atSignIn || iconOnly) return 0;
+#ifdef Q_OS_WIN
+            // Windows lets only the program the person has just started put a
+            // window in front. Without handing that right over, the running
+            // copy opens its window behind the others and the person sees
+            // nothing but the icon next to the clock.
+            AllowSetForegroundWindow(ASFW_ANY);
+#endif
             app.sendMessage("Wake up!");
             return 0;
         }
@@ -212,6 +261,8 @@ int main(int argc, char* argv[])
 
     std::unique_ptr<FileLogger> fileLog;
     if (!preview) fileLog = std::make_unique<FileLogger>();
+    // What a window has left that was ended while it changed the office network.
+    if (!preview) Disk::removeOldHandovers(QDir::tempPath());
     Logger::instance().addMessage(QString("%1 (%2) logging started...").arg(app.applicationDisplayName()).arg(app.applicationVersion()));
 
     gnutls_global_init();
@@ -227,6 +278,8 @@ int main(int argc, char* argv[])
                     "with many VPN protocols."));
     parser.addHelpOption();
     parser.addVersionOption();
+    parser.addOption({"autostart", QObject::tr("Start as at sign-in: without a window, unless the settings ask for one")});
+    parser.addOption({"tray", QObject::tr("Start as the icon next to the clock, without a window")});
     parser.addOption({"preview", QObject::tr("Preview the interface without administrator access or network changes")});
     parser.addOption({"preview-screenshot", QObject::tr("Save a UI rendering in preview mode and exit"), "path"});
     parser.addOption({"preview-view", QObject::tr("Which view --preview-screenshot renders"), "name", "main"});
@@ -254,9 +307,10 @@ int main(int argc, char* argv[])
         const auto appearance = parser.value("preview-appearance");
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
         if (appearance == QLatin1String("dark") || appearance == QLatin1String("light")) {
-            QGuiApplication::styleHints()->setColorScheme(appearance == QLatin1String("dark") ? Qt::ColorScheme::Dark
-                                                                                             : Qt::ColorScheme::Light);
+            const bool dark = appearance == QLatin1String("dark");
+            QGuiApplication::styleHints()->setColorScheme(dark ? Qt::ColorScheme::Dark : Qt::ColorScheme::Light);
             QCoreApplication::processEvents(); // the palette follows the appearance
+            if (Appearance::isDark(app.palette()) != dark) app.setPalette(previewPalette(dark));
         }
 #endif
         // A frozen frame: the same picture every time it is rendered.
@@ -264,6 +318,9 @@ int main(int argc, char* argv[])
             Motion::freeze(parser.isSet("preview-progress") ? parser.value("preview-progress").toDouble() : 0.35);
     }
     const bool previewOfView = preview && (!screenshotPath.isEmpty() || parser.isSet("preview-view"));
+    // The panel that opens from the icon next to the clock is drawn also where there is no such place.
+    if (const auto view = parser.value("preview-view"); previewOfView
+        && (view.startsWith(QLatin1String("panel")) || view.startsWith(QLatin1String("office-tray")))) haveTray = true;
     if (!screenshotPath.isEmpty()) {
         // Nothing of a picture being made appears on the screen.
         app.setProperty("previewScreenshot", true);
@@ -277,16 +334,16 @@ int main(int argc, char* argv[])
         OcSettings settings;
         const bool english = parser.value("preview-language") == QLatin1String("en");
         QStringList servers = english
-            ? QStringList{"Moscow office", "Saint Petersburg office, reserve line", "Data centre"}
-            : QStringList{QStringLiteral("Офис Москва"), QStringLiteral("Офис Санкт-Петербург, резервный канал"),
+            ? QStringList{"Main office", "Branch office, reserve line", "Data centre"}
+            : QStringList{QStringLiteral("Главный офис"), QStringLiteral("Филиал, резервный канал"),
                   QStringLiteral("Дата-центр")};
-        const QStringList gateways{"https://vpn.example.com", "https://spb.example.com:8443", "https://203.0.113.10"};
+        const QStringList gateways{"https://vpn.example.com", "https://branch.example.com:8443", "https://203.0.113.10"};
         // The list is sorted by name; by default the second sample server is the chosen one.
         const int chosen = qBound(0, parser.value("preview-server").toInt(), 2);
         if (const auto name = parser.value("preview-server-name").trimmed(); !name.isEmpty()) servers[chosen] = name;
         for (int index = 0; index < servers.size(); ++index) {
             settings.setValue("server:" + servers.at(index) + "/server", gateways.at(index));
-            settings.setValue("server:" + servers.at(index) + "/protocol-name", "anyconnect");
+            settings.setValue("server:" + servers.at(index) + "/protocol-name", index == 1 ? "auto" : "anyconnect");
         }
         settings.setValue("Settings/language", english ? "en" : "ru");
         settings.setValue("Profiles/currentIndex", chosen);
@@ -310,9 +367,15 @@ int main(int argc, char* argv[])
     if (!screenshotPath.isEmpty()) mainWindow.setAttribute(Qt::WA_DontShowOnScreen);
     if (const auto size = parser.value("preview-size").split(QLatin1Char('x')); preview && size.size() == 2)
         mainWindow.resize(size.at(0).toInt(), size.at(1).toInt());
-    // "Start without a window" on macOS: never show it, rather than show and hide.
-    if (!mainWindow.startsHidden() || preview)
+    // A window that is not wanted is never shown, rather than shown and hidden.
+    if (!mainWindow.startsHidden(atSignIn, iconOnly) || preview)
         mainWindow.show();
+#ifdef Q_OS_MACOS
+    // The login item starts the application, with the word that it is the login
+    // item. macOS would also reopen it by itself after a restart, earlier and
+    // without that word: the window would open whatever the settings say.
+    if (!preview) leaveSignInToTheLoginItem();
+#endif
     mainWindow.setWindowTitle(APP_NAME);
     if (preview)
         mainWindow.setWindowTitle(QStringLiteral(APP_NAME) + " (preview)");
@@ -321,30 +384,45 @@ int main(int argc, char* argv[])
         const int step = parser.value("preview-step").toInt();
         const auto errorText = parser.value("preview-error");
         const auto errorDetail = parser.value("preview-error-detail");
-        if (!MainWindow::previewViews().contains(view)) {
-            std::fprintf(stderr, "Unknown view. Known views: %s\n",
-                qPrintable(MainWindow::previewViews().join(QLatin1Char(' '))));
+        const auto views = MainWindow::previewViews() + MainWindow::officePreviewViews();
+        if (!views.contains(view)) {
+            std::fprintf(stderr, "Unknown view. Known views: %s\n", qPrintable(views.join(QLatin1Char(' '))));
             return 1;
         }
+        // Pages of the same window.
+        const int page = view == QLatin1String("office-settings") ? 1 : view == QLatin1String("office-devices") ? 2 : 0;
+        const bool settingsWindow = page || view == QLatin1String("preferences");
+        const auto openSettings = [&mainWindow, page, view] {
+            if (page) mainWindow.previewView(view);
+            QMetaObject::invokeMethod(&mainWindow, "showPreferences", Qt::QueuedConnection);
+        };
+        const auto turnToPage = [page](QWidget* settings) {
+            if (auto tabs = settings ? settings->findChild<QTabWidget*>("preferencesTabs") : nullptr)
+                tabs->setCurrentIndex(page);
+        };
         // Without a picture to save, the view stays on screen and moves: this
         // is how the states and their animations are looked at by eye.
-        if (screenshotPath.isEmpty()) QTimer::singleShot(200, &mainWindow, [&mainWindow, view, step, errorText, errorDetail] {
-            if (view == QLatin1String("preferences")) {
-                QMetaObject::invokeMethod(&mainWindow, "showPreferences", Qt::QueuedConnection);
+        if (screenshotPath.isEmpty()) QTimer::singleShot(200, &mainWindow, [&mainWindow, view, step, errorText, errorDetail, settingsWindow, openSettings, turnToPage] {
+            if (settingsWindow) {
+                QTimer::singleShot(250, &mainWindow, [&mainWindow, turnToPage] {
+                    turnToPage(mainWindow.findChild<QWidget*>("preferencesDialog"));
+                });
+                openSettings();
                 return;
             }
             if (QWidget* target = mainWindow.previewView(view, step, errorText, errorDetail); target && target != &mainWindow) target->show();
         });
-        else QTimer::singleShot(200, &mainWindow, [&mainWindow, &app, screenshotPath, view, step, errorText, errorDetail] {
+        else QTimer::singleShot(200, &mainWindow, [&mainWindow, &app, screenshotPath, view, step, errorText, errorDetail, settingsWindow, openSettings, turnToPage] {
             // The settings window is modal: take its picture from inside its own loop.
-            if (view == QLatin1String("preferences")) {
-                QTimer::singleShot(250, &mainWindow, [&mainWindow, &app, screenshotPath] {
+            if (settingsWindow) {
+                QTimer::singleShot(250, &mainWindow, [&mainWindow, &app, screenshotPath, turnToPage] {
                     auto settings = mainWindow.findChild<QWidget*>("preferencesDialog");
+                    turnToPage(settings);
                     const bool saved = settings && settings->grab().save(screenshotPath);
                     if (settings) settings->close();
                     app.exit(saved ? 0 : 1);
                 });
-                QMetaObject::invokeMethod(&mainWindow, "showPreferences", Qt::QueuedConnection);
+                openSettings();
                 return;
             }
             QWidget* target = mainWindow.previewView(view, step, errorText, errorDetail);

@@ -3,9 +3,9 @@ set -eu
 project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 release_version=$(cat "$project_dir/VERSION")
 app=${1:?Usage: build-macos-installer.sh /path/to/OpenConnect-GUI-KillSwitch.app [preset]}
-# With a preset name (a directory of presets/ holding a default-servers.json)
-# the package is the same, named "...-<preset>.pkg", and carries that list of
-# servers among its scripts; postinstall installs it.
+# With a preset name (a directory of presets/ holding a default-servers.json, an
+# office.json or both) the package is the same, named "...-<preset>.pkg", and
+# carries these files among its scripts; postinstall installs them.
 preset=${2:-}
 dist_dir=${OCGUI_DIST_DIR:-"$project_dir/dist"}
 mkdir -p "$dist_dir"
@@ -17,7 +17,7 @@ remove_scripts="$stage/remove-scripts"
 resources="$stage/resources"
 support="$payload/Library/Application Support/OpenConnect-GUI-KillSwitch"
 runtime="$payload/Library/PrivilegedHelperTools/OpenConnect-KillSwitch"
-mkdir -p "$payload/Applications" "$payload/Library/LaunchDaemons" "$support" "$scripts" "$runtime" "$remove_scripts" "$resources"
+mkdir -p "$payload/Applications" "$payload/Library/LaunchDaemons" "$payload/Library/LaunchAgents" "$support" "$scripts" "$runtime" "$remove_scripts" "$resources"
 ditto --norsrc --noextattr --noqtn --noacl "$app" "$payload/Applications/OpenConnect-GUI-KillSwitch.app"
 # A launchd root executable must live outside the admin-writable /Applications
 # directory. Keep its complete runtime under a root-owned protected parent.
@@ -30,7 +30,8 @@ ditto --norsrc --noextattr --noqtn --noacl "$app" "$runtime/Runtime.app"
 codesign --force --deep --sign - "$runtime/Runtime.app"
 codesign --verify --deep --strict "$runtime/Runtime.app"
 cp -X "$project_dir/scripts/installer/net.openconnect-vpn.killswitch.service.plist" "$payload/Library/LaunchDaemons/"
-cp -X "$project_dir/scripts/installer/net.openconnect-vpn.killswitch.gui.plist" "$support/"
+# The login item of every account, not of the one that installs the package.
+cp -X "$project_dir/scripts/installer/net.openconnect-vpn.killswitch.gui.plist" "$payload/Library/LaunchAgents/"
 cp -X "$project_dir/scripts/recover-killswitch.sh" "$support/recover-killswitch.sh"
 cp -X "$project_dir/scripts/clean-macos-all.sh" "$support/clean-macos-all.sh"
 cp -X "$project_dir/README.md" "$support/README.md"
@@ -39,8 +40,10 @@ cp -X "$project_dir/VERSION" "$support/VERSION"
 cp -X "$project_dir/scripts/installer/preinstall" "$scripts/preinstall"
 cp -X "$project_dir/scripts/installer/postinstall" "$scripts/postinstall"
 if [ -n "$preset" ]; then
-    cp -X "$(python3 "$project_dir/scripts/preset-builds.py" file "$preset")" "$scripts/default-servers.json"
-    chmod 644 "$scripts/default-servers.json"
+    for name in default-servers.json office.json; do
+        file=$(python3 "$project_dir/scripts/preset-builds.py" file "$preset" "$name")
+        if [ -n "$file" ]; then cp -X "$file" "$scripts/$name"; chmod 644 "$scripts/$name"; fi
+    done
 fi
 python3 - "$app" "$scripts/requirements.conf" "$project_dir/scripts/installer/Distribution.xml" "$stage/Distribution.xml" <<'PY'
 import pathlib, plistlib, re, subprocess, sys
@@ -64,7 +67,7 @@ pathlib.Path(sys.argv[4]).write_text(distribution, encoding='utf-8')
 PY
 chmod 644 "$scripts/requirements.conf"
 chmod 755 "$scripts/preinstall" "$scripts/postinstall" "$support/recover-killswitch.sh" "$support/clean-macos-all.sh"
-chmod 644 "$payload/Library/LaunchDaemons/"*.plist "$support/"*.plist
+chmod 644 "$payload/Library/LaunchDaemons/"*.plist "$payload/Library/LaunchAgents/"*.plist
 # Never let Installer relocate this bundle to a development/dist copy, and
 # replace an earlier local build even when its upstream version is identical.
 python3 - "$stage/components.plist" <<'PY'

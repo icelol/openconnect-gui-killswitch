@@ -29,7 +29,7 @@ enum class Kind { Bool, Int, Choice, Text };
 
 struct Option {
     const char* key;     // name in the profile and in the service request
-    const char* cli;     // the matching option of the openconnect command
+    const char* cli;     // the matching option of the openconnect command; null: a setting of IKEv2 alone
     const char* section; // "connection", "network", "identity", "security"
     Kind kind;
     int min;             // Int: smallest accepted value other than `off`
@@ -236,6 +236,18 @@ inline const QList<Option>& all()
             "Для специалистов. Такой же список для серверов с более новым DTLS 1.2. Пусто — предлагать "
             "всё, что поддерживает OpenConnect.",
             true},
+
+        // ---- IKEv2 --------------------------------------------------------
+        // Nothing the openconnect command knows: for src/ikev2.
+        {"ikev2Name", nullptr, "security", Kind::Text, 0, 0, 0, nullptr, "A-Za-z0-9._-", 253,
+            nullptr, nullptr,
+            "Name of the server in its IKEv2 certificate",
+            "Имя сервера в сертификате IKEv2",
+            "Normally empty: the certificate is issued for the address of the server. Fill it in only if the "
+            "administrator gave you another name for IKEv2.",
+            "Обычно пусто: сертификат выдан на адрес сервера. Заполните, только если администратор дал для "
+            "IKEv2 другое имя.",
+            false},
     };
     return options;
 }
@@ -251,6 +263,10 @@ inline QStringList choices(const Option& option)
 {
     return QString::fromLatin1(option.choices).split(QLatin1Char(' '), Qt::SkipEmptyParts);
 }
+
+// Which of the two kinds of VPN a setting is for.
+inline bool forIkev2(const Option& option) { return !option.cli || qstrcmp(option.key, "mtu") == 0; }
+inline bool forOpenConnect(const Option& option) { return option.cli; }
 
 inline QVariant defaultValue(const Option& option)
 {

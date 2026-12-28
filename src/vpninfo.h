@@ -22,6 +22,7 @@
 #include <QString>
 #include <QUrl>
 #include "common.h"
+#include <functional>
 
 class MainWindow;
 class StoredServer;
@@ -72,6 +73,11 @@ public:
     // Set once the login request went out: a failure before that is local
     // (settings, firewall) and repeating it with another address is useless.
     bool loginAttempted = false;
+    // While another tunnel stands that leads nowhere: the address of the server,
+    // for the names are asked for in that tunnel too, and what makes a socket
+    // leave beside it.
+    QString pastAddress;
+    std::function<bool(qintptr socket)> goPast;
     // Contract code of the last kill switch failure, when there is one.
     QString last_err_code;
     // Tells the kill switch which address this session is connected to.

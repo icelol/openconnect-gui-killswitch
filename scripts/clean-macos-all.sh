@@ -60,6 +60,9 @@ printf '%s\n' 'Stopping OpenConnect test autostart and GUI...'
 /bin/launchctl bootout system/net.openconnect-vpn.killswitch.service 2>/dev/null || :
 /bin/launchctl bootout "gui/$desktop_uid/net.openconnect-vpn.killswitch.gui" 2>/dev/null || :
 /usr/bin/killall -TERM OpenConnect-GUI-KillSwitch 2>/dev/null || :
+# The window saves its settings when it ends: they are removed after that.
+attempt=0
+while [ "$attempt" -lt 50 ] && /usr/bin/pgrep -x OpenConnect-GUI-KillSwitch >/dev/null; do attempt=$((attempt + 1)); /bin/sleep 0.1; done
 
 # No global PF reload, disable, rules/state flush, or changes to Cisco anchors.
 printf '%s\n' 'Removing only the OpenConnect test firewall rules...'
@@ -110,6 +113,20 @@ fi
 # Paths in the home directory are removed with the desktop user's own rights,
 # so a planted link there cannot aim a root deletion at another location.
 if [ "$desktop_uid" -ge 500 ]; then
+    # cfprefsd keeps the settings in memory and would write a file that was
+    # only deleted once more, with the old servers in it.
+    for domain in com.openconnect-gui-team.OpenConnect-GUI-KillSwitch com.openconnect-gui-team.OpenConnect-GUI-KillSwitch-Preview; do
+        if /bin/launchctl asuser "$desktop_uid" /usr/bin/sudo -u "$desktop_user" /usr/bin/defaults delete "$domain" >/dev/null 2>&1; then
+            printf 'Removed settings: %s\n' "$domain"
+        fi
+    done
+    # The passwords this program has remembered, one entry for every server.
+    attempt=0
+    while [ "$attempt" -lt 64 ] && /bin/launchctl asuser "$desktop_uid" /usr/bin/sudo -u "$desktop_user" \
+            /usr/bin/security delete-generic-password -s net.openconnect-vpn.gui.killswitch.vpn-password >/dev/null 2>&1; do
+        attempt=$((attempt + 1))
+    done
+    if [ "$attempt" -gt 0 ]; then printf 'Removed remembered passwords: %s\n' "$attempt"; fi
     for target in \
         "$desktop_home/Library/LaunchAgents/net.openconnect-vpn.killswitch.gui.plist" \
         "$desktop_home/Library/Preferences/com.openconnect-gui-team.OpenConnect-GUI-KillSwitch.plist" \
@@ -131,6 +148,7 @@ for target in \
     /Applications/OpenConnect-GUI-KillSwitch.app \
     /Library/PrivilegedHelperTools/OpenConnect-KillSwitch \
     '/Library/Application Support/OpenConnect-GUI-KillSwitch' \
+    /Library/LaunchAgents/net.openconnect-vpn.killswitch.gui.plist \
     /Library/LaunchDaemons/net.openconnect-vpn.killswitch.boot.plist \
     /Library/LaunchDaemons/net.openconnect-vpn.killswitch.service.plist \
     /var/root/Library/Preferences/com.openconnect-gui-team.OpenConnect-GUI-KillSwitch.plist \
@@ -139,6 +157,7 @@ for target in \
     /var/log/openconnect-killswitch-boot.log \
     /var/log/openconnect-network-service.log \
     /var/log/openconnect-network-service-error.log \
+    /var/log/openconnect-network-service-error.log.previous \
     /var/log/openconnect-killswitch-boot-error.log \
     "$runtime"; do
     if [ -e "$target" ] || [ -L "$target" ]; then
@@ -153,6 +172,11 @@ if [ "$desktop_uid" -ge 500 ]; then
     /bin/launchctl asuser "$desktop_uid" /usr/bin/sudo -u "$desktop_user" "$lsregister" -gc 2>/dev/null || :
 fi
 
+if [ "$desktop_uid" -ge 500 ] && /bin/launchctl asuser "$desktop_uid" /usr/bin/sudo -u "$desktop_user" \
+        /usr/bin/defaults read com.openconnect-gui-team.OpenConnect-GUI-KillSwitch >/dev/null 2>&1; then
+    printf '%s\n' 'ERROR: the settings of the application are still there.' >&2
+    exit 1
+fi
 if /bin/launchctl print system/net.openconnect-vpn.killswitch.boot >/dev/null 2>&1; then
     printf '%s\n' 'ERROR: boot service is still registered.' >&2
     exit 1

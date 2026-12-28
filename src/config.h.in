@@ -32,7 +32,7 @@
 #cmakedefine PRODUCT_NAME_LONG "@PRODUCT_NAME_LONG@"
 #cmakedefine PROJECT_VERSION "@PROJECT_VERSION@"
 
-// This is used to compare with the latest release on gitlab
+// This is used to compare with the latest published release
 // to find out whether a newer version exists.
 #cmakedefine INTERNAL_PROJECT_VERSION "@INTERNAL_PROJECT_VERSION@"
 #cmakedefine PRODUCT_NAME_COPYRIGHT_FULL "@PRODUCT_NAME_COPYRIGHT_FULL@"
@@ -42,7 +42,7 @@
 #cmakedefine APP_RELEASES_URL "@APP_RELEASES_URL@"
 #cmakedefine APP_DOWNLOAD_WIN_URL "@APP_DOWNLOAD_WIN_URL@"
 #cmakedefine APP_ISSUES_URL "@APP_ISSUES_URL@"
-#cmakedefine GITLAB_LATEST_RELEASE_URL "@GITLAB_LATEST_RELEASE_URL@"
+#cmakedefine APP_LATEST_RELEASE_URL "@APP_LATEST_RELEASE_URL@"
 
 #cmakedefine CMAKE_PROJECT_HOMEPAGE_URL "@CMAKE_PROJECT_HOMEPAGE_URL@"
 #cmakedefine DEFAULT_VPNC_SCRIPT "@DEFAULT_VPNC_SCRIPT@"

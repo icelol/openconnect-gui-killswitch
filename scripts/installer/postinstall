@@ -19,18 +19,15 @@ run_step() {
 binary='/Library/PrivilegedHelperTools/OpenConnect-KillSwitch/Runtime.app/Contents/MacOS/OpenConnect-GUI-KillSwitch'
 support='/Library/Application Support/OpenConnect-GUI-KillSwitch'
 daemon='/Library/LaunchDaemons/net.openconnect-vpn.killswitch.service.plist'
+agent='/Library/LaunchAgents/net.openconnect-vpn.killswitch.gui.plist'
 stage=desktop-account
+# Nobody has to be signed in: a management system installs at the login window,
+# where /dev/console belongs to root, or while a new Mac is being set up, where
+# it belongs to an account of the system.
 desktop_uid=$(/usr/bin/stat -f '%u' /dev/console)
 if [ "$desktop_uid" -lt 500 ]; then
-    printf '%s\n' 'Install from the logged-in macOS desktop account.' >&2
-    exit 1
-fi
-desktop_user=$(/usr/bin/id -nu "$desktop_uid")
-desktop_home=$(/usr/bin/dscl . -read "/Users/$desktop_user" NFSHomeDirectory | /usr/bin/cut -d ' ' -f 2-)
-agent_dir="$desktop_home/Library/LaunchAgents"
-agent="$agent_dir/net.openconnect-vpn.killswitch.gui.plist"
-if [ -L "$desktop_home/Library" ] || [ -L "$agent_dir" ] || [ -L "$agent" ]; then
-    printf '%s\n' 'Unsafe LaunchAgents path.' >&2; exit 1
+    desktop_uid=
+    printf '%s\n' 'Nobody is signed in; the application starts at the next sign-in.'
 fi
 # Verify the exact runtime at launchd's path before invoking any privileged
 # diagnostic. A relocated v6 must never cause us to execute the old v5 helper.
@@ -56,11 +53,9 @@ if ! run_step boot-configuration "$binary" --prepare-boot; then
     fi
 fi
 
-# Root-owned identity policy; VPN endpoints come from the user's profiles.
-stage=service-configuration
-/usr/bin/printf '{"schema":2,"uid":%s}\n' "$desktop_uid" > "$support/service.json"
-/bin/chmod 600 "$support/service.json"
-/usr/sbin/chown root:wheel "$support/service.json"
+# Who controls the service: everyone at this Mac, or one account if the
+# administrator has chosen so (--service-users). An update keeps the choice.
+run_step service-configuration "$binary" --service-users keep
 
 # A list of servers becomes the default list for the users of this Mac, so
 # nobody has to type the address of the VPN. It holds addresses, no secrets,
@@ -82,9 +77,22 @@ for servers in "$package_dir/default-servers.json" "$script_dir/default-servers.
     printf '%s\n' 'WARNING: default-servers.json is empty or larger than 64 KB; ignored.' >&2
 done
 
+# office.json says how the office network of a company is recognised
+# (docs/office-mode.md). It is looked for in the same two places. The program
+# itself checks it and keeps an installed one that is newer; the service started
+# below reads it. A copy stays as office.default.json: the settings can put it
+# back. Installation never fails because of this file.
+for office in "$package_dir/office.json" "$script_dir/office.json"; do
+    if [ ! -e "$office" ] && [ ! -L "$office" ]; then continue; fi
+    if run_step office-policy "$binary" --office-policy-install "$office" --from-installer; then break; fi
+    printf 'WARNING: %s was not installed; the line above says why.\n' "$office" >&2
+done
+
 # v5 ran the GUI as root. Move only this application's preferences, without
 # printing credentials. Newer profile values take precedence.
-run_step preferences-migration "$binary" --migrate-preferences "$desktop_uid"
+if [ -n "$desktop_uid" ]; then
+    run_step preferences-migration "$binary" --migrate-preferences "$desktop_uid"
+fi
 
 /bin/rm -f /Library/LaunchDaemons/net.openconnect-vpn.killswitch.boot.plist
 # Bootstrap the standard root hook only when PF is empty, as in earlier builds.
@@ -118,12 +126,22 @@ if [ -d "$misplaced" ] && [ ! -L "$misplaced" ]; then
         /bin/rm -rf -- "$misplaced"
     fi
 fi
+# The package brings one login item for every account of this Mac. Up to 1.6 it
+# was a file in the home of whoever installed the program: that one goes, with
+# the rights of its owner, so that a link planted there leads nowhere.
 stage=login-agent
-# Write into the home directory with the desktop user's own rights. The link
-# checks above ran earlier; a path swapped since then must not turn into a
-# root-created file owned by that user somewhere else.
-if [ ! -d "$agent_dir" ]; then /usr/bin/sudo -u "$desktop_user" /bin/mkdir -m 755 "$agent_dir"; fi
-/usr/bin/sudo -u "$desktop_user" /usr/bin/install -m 644 "$support/net.openconnect-vpn.killswitch.gui.plist" "$agent"
-/bin/launchctl bootout "gui/$desktop_uid/net.openconnect-vpn.killswitch.gui" 2>/dev/null || :
-/bin/launchctl bootstrap "gui/$desktop_uid" "$agent"
+for home in /Users/*; do
+    old="$home/Library/LaunchAgents/net.openconnect-vpn.killswitch.gui.plist"
+    if [ ! -e "$old" ] && [ ! -L "$old" ]; then continue; fi
+    owner=$(/usr/bin/stat -f '%u' "$home")
+    if [ "$owner" -lt 500 ]; then continue; fi
+    /usr/bin/sudo -u "#$owner" /bin/rm -f -- "$old" \
+        || printf 'WARNING: %s could not be removed; it does the same as the new login item.\n' "$old" >&2
+done
+if [ -n "$desktop_uid" ]; then
+    /bin/launchctl bootout "gui/$desktop_uid/net.openconnect-vpn.killswitch.gui" 2>/dev/null || :
+    # A login item that was switched off in the settings of the system stays off.
+    /bin/launchctl bootstrap "gui/$desktop_uid" "$agent" \
+        || printf '%s\n' 'WARNING: the application was not opened; open it from the Applications folder.' >&2
+fi
 printf '%s\n' 'PASS: authenticated network controls available; GUI displays the separately verified firewall state.'

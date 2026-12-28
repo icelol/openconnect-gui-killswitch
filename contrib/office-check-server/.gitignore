@@ -1,0 +1,4 @@
+# Made by make-keys.sh; the .key files are secret.
+office-keys/
+*.key
+*.crt

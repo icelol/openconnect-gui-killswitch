@@ -592,6 +592,24 @@ void StoredServer::set_service_options(const QJsonObject& options)
         set_option(it.key(), it.value().toVariant());
 }
 
+QString StoredServer::protocol_of(const QString& label)
+{
+    if (label.isEmpty()) return {};
+    OcSettings settings;
+    settings.beginGroup(PREFIX + label);
+    if (settings.value("server").toString().isEmpty()) return {};
+    const auto protocol = settings.value("protocol-name").toString();
+    return protocol.isEmpty() ? QStringLiteral("anyconnect") : protocol; // as load() reads it
+}
+
+bool StoredServer::change_protocol(const QString& label, const QString& protocol)
+{
+    if (protocol.isEmpty() || protocol_of(label).isEmpty()) return false;
+    OcSettings settings;
+    settings.setValue(PREFIX + label + QStringLiteral("/protocol-name"), protocol);
+    return true;
+}
+
 bool StoredServer::remember_username(const QString& label, const QString& username)
 {
     if (label.isEmpty() || username.isEmpty() || username.size() > 1024) return false;
@@ -601,6 +619,15 @@ bool StoredServer::remember_username(const QString& label, const QString& userna
     if (settings.value("server").toString().isEmpty()) return false;
     if (settings.value("username").toString() != username) settings.setValue("username", username);
     return true;
+}
+
+QStringList StoredServer::usernames()
+{
+    OcSettings settings;
+    QStringList names;
+    for (const auto& key : settings.allKeys())
+        if (key.startsWith(QLatin1String(PREFIX)) && key.endsWith(QLatin1String("/username"))) names << settings.value(key).toString();
+    return names;
 }
 
 bool StoredServer::password_remembered(const QString& label)

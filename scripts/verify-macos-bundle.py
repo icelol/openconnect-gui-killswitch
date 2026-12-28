@@ -81,6 +81,11 @@ if not script.is_file():
 elif floor and hashlib.sha256(script.read_bytes()).hexdigest() != pinned:
     failures.append("Contents/Resources/vpnc-script is not the pinned revision")
 
+# IKEv2: the program, and what OpenSSL needs for a login with a password.
+for name in ("Contents/MacOS/ocgui-ikev2", "Contents/Frameworks/ossl-modules/legacy.dylib"):
+    if floor and not (app / name).is_file():
+        failures.append(name + " is missing")
+
 print(json.dumps({"macho_files": count, "minimum_macos": ".".join(map(str, minimum)),
     "declared_minimum": info["LSMinimumSystemVersion"], "errors": failures}, indent=2))
 sys.exit(bool(failures) or count == 0)

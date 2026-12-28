@@ -126,10 +126,16 @@ public:
     QJsonObject service_options() const;
     void set_service_options(const QJsonObject& options);
 
+    // The type of the connection by itself. Empty for a server that is not
+    // saved; the change writes that one value and nothing else.
+    static QString protocol_of(const QString& label);
+    static bool change_protocol(const QString& label, const QString& protocol);
     // The user name of the last successful sign-in, kept so that it is not
     // asked for again. Writes that one value of an existing profile and
     // nothing else; a profile that does not exist is not created.
     static bool remember_username(const QString& label, const QString& username);
+    // Those of all saved servers.
+    static QStringList usernames();
     // A mark that the password of this server is remembered in the system
     // store of passwords (SecretStore.h). The password itself is never here.
     static bool password_remembered(const QString& label);

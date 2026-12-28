@@ -27,13 +27,17 @@ if '--dependencies' not in sys.argv:
     for name in ('LICENSE.txt', 'README.md', 'README.ru.md', 'VERSION', 'UPSTREAM.md', 'AUTHORS'):
         shutil.copy2(root / name, stage / name)
     (stage/'docs').mkdir(exist_ok=True)
-    for name in ('windows.md','windows.ru.md','windows-architecture.md','macos-killswitch.md'):
+    for name in ('windows.md','windows.ru.md','windows-architecture.md','macos-killswitch.md',
+                 'office-mode.md','office.example.json'):
         shutil.copy2(root/'docs'/name,stage/'docs'/name)
     (stage / 'licenses').mkdir(exist_ok=True)
     for source in (root / 'docs/third-party').glob('*'):
         if source.is_file(): shutil.copy2(source, stage / 'licenses' / source.name)
-    for source in (root/'patches').glob('openconnect-9.21-*.patch'):
-        shutil.copy2(source, stage/'licenses'/source.name)
+    for pattern in ('openconnect-9.21-*.patch', 'strongswan-6.2.0-*.patch'):
+        for source in (root/'patches').glob(pattern): shutil.copy2(source, stage/'licenses'/source.name)
+    # MSCHAPv2 is a login with MD4 and DES, which OpenSSL keeps in a module apart.
+    (stage/'ossl-modules').mkdir(exist_ok=True)
+    shutil.copy2(prefix/'lib/ossl-modules/legacy.dll', stage/'ossl-modules/legacy.dll')
 
 search = [root / 'build/deps/openconnect/bin', prefix / 'bin']
 system = pathlib.Path(os.environ.get('SystemRoot', 'C:/Windows')) / 'System32'

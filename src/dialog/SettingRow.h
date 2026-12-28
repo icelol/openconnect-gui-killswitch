@@ -8,7 +8,10 @@
 #include <QBoxLayout>
 #include <QFrame>
 #include <QLabel>
+#include <QRadioButton>
 #include <QString>
+#include <QStyle>
+#include <QStyleOptionButton>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -47,6 +50,25 @@ inline QWidget* create(const QString& title, const QString& help, QWidget* contr
     helpLabel->setProperty("role", caution ? "caution" : "hint");
     column->addWidget(helpLabel);
     return row;
+}
+
+// One of several: a radio button, and under its words (not under its circle)
+// the sentence that explains it.
+inline QRadioButton* option(const QString& title, const QString& help, QBoxLayout* column, QWidget* parent)
+{
+    auto button = new QRadioButton(title, parent);
+    button->setAccessibleDescription(help);
+    auto helpLabel = new QLabel(help, parent);
+    helpLabel->setObjectName(QStringLiteral("settingHelp"));
+    helpLabel->setWordWrap(true);
+    helpLabel->setProperty("role", "hint");
+    QStyleOptionButton look;
+    look.initFrom(button);
+    look.rect = QRect(QPoint(), button->sizeHint());
+    helpLabel->setContentsMargins(button->style()->subElementRect(QStyle::SE_RadioButtonContents, &look, button).left(), 0, 0, 0);
+    column->addWidget(button);
+    column->addWidget(helpLabel);
+    return button;
 }
 
 inline QLabel* sectionTitle(const QString& text, QWidget* parent = nullptr)

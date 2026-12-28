@@ -35,10 +35,24 @@ set(${PROJECT_NAME}_SRCS
 
     FileLogger.cpp
     OcSettings.h
+    Ikev2Session.cpp
+    Ikev2Session.h
+    ServerDoor.cpp
+    ServerDoor.h
     NetworkService.cpp
     NetworkService.h
+    ServiceLog.cpp
+    ServiceLog.h
     NetworkClient.cpp
     NetworkClient.h
+    ReportMaker.cpp
+    ReportMaker.h
+    ServiceLogReader.cpp
+    ServiceLogReader.h
+    SupportReport.cpp
+    SupportReport.h
+    ZipWriter.cpp
+    ZipWriter.h
     VpnCallbacks.h
     VpnTunnelParameters.h
     VpnOptions.h
@@ -56,7 +70,67 @@ set(${PROJECT_NAME}_SRCS
     dialog/RouteStrip.h
     dialog/StepIndicator.h
     dialog/ServerListView.h
+    dialog/ReportDialog.cpp
+    dialog/ReportDialog.h
+    dialog/OfficeView.cpp
+    dialog/OfficeView.h
+    dialog/ConnectionWay.cpp
+    dialog/ConnectionWay.h
+    dialog/OfficeChoice.h
+    dialog/OfficeOpenDialog.h
+    dialog/OfficeSettings.h
+    dialog/LocalSettings.h
+    dialog/OfficeNetwork.cpp
+    dialog/OfficeNetwork.h
+    dialog/OfficeNetworkDialog.cpp
+    dialog/OfficeNetworkDialog.h
+    dialog/OfficeJournal.h
+    dialog/OtherAccount.h
+    dialog/OutsidePanel.cpp
+    dialog/OutsidePanel.h
+    dialog/PortalCard.h
     NetworkGuard.h
+    Digest.h
+    OfficeTypes.h
+    OfficePolicy.cpp
+    OfficePolicy.h
+    OfficeLogic.cpp
+    OfficeLogic.h
+    OfficeCheck.cpp
+    OfficeCheck.h
+    OfficeMode.cpp
+    OfficeMode.h
+    OfficeFirewall.h
+    LocalNetwork.h
+    LocalNetworks.cpp
+    LocalNetworks.h
+    ServiceFile.h
+    DiskLimits.h
+    OfficeSystem.cpp
+    PortalCheck.cpp
+    PortalCheck.h
+    PortalWatch.cpp
+    PortalWatch.h
+    NetworkServicePortal.cpp
+    LogShip.cpp
+    LogShip.h
+    LogSend.cpp
+    LogSend.h
+    LogShipper.cpp
+    LogShipper.h
+    NetworkServiceLogs.cpp
+    OfficeTool.cpp
+    OfficeTool.h
+    ServiceUsers.cpp
+    ServiceUsers.h
+    OfficeDraft.cpp
+    OfficeDraft.h
+    AdministratorCommand.cpp
+    AdministratorCommand.h
+    NetworkLinks.h
+    NetworkLinksNews.h
+    NetworkLinksRules.cpp
+    NetworkLinksRules.h
     MacBootGuard.h
     SecretStore.cpp
     SecretStore.h
@@ -64,7 +138,7 @@ set(${PROJECT_NAME}_SRCS
 )
 
 if(WIN32)
-    list(APPEND ${PROJECT_NAME}_SRCS NetworkGuardWin.cpp WindowsSystemService.cpp WindowsSystemService.h WindowsDnsBootstrap.cpp WindowsDnsBootstrap.h)
+    list(APPEND ${PROJECT_NAME}_SRCS NetworkGuardWin.cpp NetworkLinksWin.cpp WindowsSystemService.cpp WindowsSystemService.h WindowsDnsBootstrap.cpp WindowsDnsBootstrap.h)
     # The remembered VPN password: Credential Manager and Windows Hello.
     list(APPEND ${PROJECT_NAME}_SRCS SecretStoreWin.cpp)
     # Calls into Windows through hand-declared interfaces: the compiler must not
@@ -74,10 +148,10 @@ else()
     # The remembered VPN password: the login keychain and LocalAuthentication.
     # Objective-C++; the C++ compiler takes a .mm file as such, so no second
     # language is enabled for the project. The file needs ARC.
-    list(APPEND ${PROJECT_NAME}_SRCS SecretStoreMac.mm)
+    list(APPEND ${PROJECT_NAME}_SRCS SecretStoreMac.mm MacRelaunch.mm MacRelaunch.h)
     set_source_files_properties(SecretStoreMac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     # WindowsDnsBootstrap.cpp: its portable, fuzzed DNS reply parser is reused by MacDnsBootstrap.
-    list(APPEND ${PROJECT_NAME}_SRCS NetworkGuardMac.cpp MacDnsBootstrap.cpp MacDnsBootstrap.h MacPfStates.cpp
+    list(APPEND ${PROJECT_NAME}_SRCS NetworkGuardMac.cpp NetworkLinksMac.cpp MacDnsBootstrap.cpp MacDnsBootstrap.h MacPfStates.cpp
         WindowsDnsBootstrap.cpp WindowsDnsBootstrap.h
         MacPreferencesMigration.cpp MacPreferencesMigration.h MacBootGuard.cpp)
 endif()
@@ -236,10 +310,16 @@ if(UNIX)
         target_link_libraries (${PROJECT_NAME}
             ${SECURITY_LIBRARY}
             "-framework CoreFoundation"
+            # NetworkLinksMac.cpp: the news that a connection changed.
+            "-framework SystemConfiguration"
+            # ServiceUsers.cpp: the login session of a caller.
+            bsm
             # dialog/Motion.cpp asks the system about "reduce motion".
             objc
             # SecretStoreMac.mm: the confirmation of the person.
             "-framework LocalAuthentication"
+            # MacRelaunch.mm: the login item is the only start at sign-in.
+            "-framework AppKit"
             "-framework Foundation"
         )
     endif()

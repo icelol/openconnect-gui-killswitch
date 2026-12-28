@@ -31,6 +31,7 @@ struct FakePf {
     bool infoFails = false;   // "pfctl -s info" times out
     bool loadTimesOut = false;      // the rules are taken by the kernel, pfctl itself is killed at its time limit
     bool anchorUnreadable = false;  // "pfctl -a <anchor> -sr" does not answer
+    QByteArray refused;             // no rules are taken that contain this
     QString releaseError = "injected release failure";
     QStringList calls;
     QString root = "anchor \"com.apple/*\" all\n";
@@ -71,6 +72,8 @@ struct FakePf {
         if (args == QStringList{"-a", NetworkGuard::anchor(), "-f", "-"}) {
             if ((input.isEmpty() && removeFails) || (!input.isEmpty() && loadFails))
                 return {1, {}, "injected load failure"};
+            if (!refused.isEmpty() && input.contains(refused))
+                return {1, {}, "injected refusal of an exception"};
             const auto parsed = parse(input);
             if (parsed.exitCode == 0)
                 installed = parsed.output.trimmed();

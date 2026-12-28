@@ -6,6 +6,7 @@
 
 #include "Appearance.h"
 #include "KillSwitchToggle.h"
+#include "OfficeChoice.h"
 #include "PowerButton.h"
 
 #include <QComboBox>
@@ -126,7 +127,19 @@ public:
         killSwitch->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         protection->addWidget(killSwitchLabel, 1);
         protection->addWidget(killSwitch);
+        // Where the office is set up, three positions take the place of the
+        // switch, on a line of their own; a mode the administrator has set is
+        // only named.
+        modeText = new QLabel(frame);
+        modeText->setObjectName("panelOfficeModeText");
+        modeText->setProperty("role", "hint");
+        modeText->hide();
+        protection->addWidget(modeText);
         layout->addLayout(protection);
+        choice = new OfficeChoice(frame);
+        choice->setObjectName("panelOfficeChoice");
+        choice->hide();
+        layout->addWidget(choice);
 
         details = new QLabel(frame);
         details->setObjectName("panelDetails");
@@ -285,6 +298,7 @@ public:
     QLabel* subtitle;
     QLabel* error;
     QLabel* killSwitchLabel;
+    QLabel* modeText;
     QLabel* details;
     QLabel* confirmText;
     QLabel* quitNote;
@@ -292,6 +306,7 @@ public:
     QFrame* errorCard;
     QComboBox* servers;
     KillSwitchToggle* killSwitch;
+    OfficeChoice* choice;
     QPushButton* confirmOn;
     QPushButton* confirmCancel;
     QPushButton* blockOff;

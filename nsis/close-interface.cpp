@@ -12,9 +12,16 @@
 //       desktop; 11 closed, all of them on other desktops; 1 an interface could
 //       not be ended or its state could not be verified (nothing else changed).
 //
-//   close-interface.exe --start "<folder>\openconnect-gui.exe"
+//   close-interface.exe --start "<folder>\openconnect-gui.exe" [--tray]
 //       Starts the interface for the user of this desktop, without the
 //       installer's administrator rights. Exit code: 0 started, 1 not started.
+//
+//   close-interface.exe --forget-user
+//       Runs "--forget" for the user of this desktop and waits for it. Exit
+//       code: 0 done, 1 not done (nobody is at a desktop here, or it failed).
+//   close-interface.exe --forget
+//       Deletes what the interface keeps for the account it runs under: the
+//       servers and settings, the remembered VPN passwords, the log.
 //
 // A separate program without the Qt runtime on purpose: an update has to close
 // the interface of the version installed now, which may be older than this
@@ -37,6 +44,9 @@
 #include <windows.h>
 #include <winsvc.h>
 #include <tlhelp32.h>
+#include <wincred.h>
+#include <shlobj.h>
+#include <shellapi.h>
 // clang-format on
 
 #include <cstdio>
@@ -323,7 +333,9 @@ int closeInterfaces(const std::wstring& program)
     return fail("the interface keeps being started again");
 }
 
-int startForDesktopUser(const std::wstring& program)
+// The process runs with the rights of the person at this desktop; nullptr and a
+// message if there is none.
+HANDLE runForDesktopUser(const std::wstring& program, const std::wstring& arguments)
 {
     // The owner of the desktop shell is the person at this desktop; the
     // installer itself runs with administrator rights, possibly as someone else.
@@ -331,28 +343,91 @@ int startForDesktopUser(const std::wstring& program)
     DWORD pid = 0;
     if (!shell || !GetWindowThreadProcessId(shell, &pid) || !pid) {
         SetLastError(NO_ERROR);
-        return fail("not started: there is no desktop shell in this session");
+        fail("not started: there is no desktop shell in this session");
+        return nullptr;
     }
     Handle process(OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid));
     Handle token, primary;
     if (!process.valid() || !OpenProcessToken(process.value, TOKEN_DUPLICATE, &token.value)
         || !DuplicateTokenEx(token.value,
             TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
-            nullptr, SecurityImpersonation, TokenPrimary, &primary.value))
-        return fail("not started: the desktop user's identity is not available");
-    std::wstring command = L"\"" + program + L"\"";
+            nullptr, SecurityImpersonation, TokenPrimary, &primary.value)) {
+        fail("not started: the desktop user's identity is not available");
+        return nullptr;
+    }
+    std::wstring command = L"\"" + program + L"\"" + arguments;
     const std::wstring folder = folderOf(program);
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION started{};
     if (!CreateProcessWithTokenW(primary.value, 0, program.c_str(), &command[0], 0, nullptr,
-            folder.empty() ? nullptr : folder.c_str(), &startup, &started))
-        return fail("not started: Windows refused to start it for the desktop user");
+            folder.empty() ? nullptr : folder.c_str(), &startup, &started)) {
+        fail("not started: Windows refused to start it for the desktop user");
+        return nullptr;
+    }
     CloseHandle(started.hThread);
-    CloseHandle(started.hProcess);
+    return started.hProcess;
+}
+
+// `quietly`: as the icon next to the clock, without a window, whatever the user
+// has chosen for the sign-in.
+int startForDesktopUser(const std::wstring& program, bool quietly)
+{
+    const Handle process(runForDesktopUser(program, quietly ? L" --tray" : L""));
+    if (!process.valid())
+        return 1;
     std::printf("interface: started for the desktop user\n");
     std::fflush(stdout);
     return 0;
+}
+
+int forgetForDesktopUser()
+{
+    wchar_t self[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, self, MAX_PATH))
+        return fail("the user data were not deleted");
+    const Handle process(runForDesktopUser(self, L" --forget"));
+    DWORD result = 1;
+    if (!process.valid() || WaitForSingleObject(process.value, 20000) != WAIT_OBJECT_0
+        || !GetExitCodeProcess(process.value, &result) || result)
+        return fail("the user data were not deleted");
+    std::printf("interface: the data of the desktop user are deleted\n");
+    std::fflush(stdout);
+    return 0;
+}
+
+// The names are those of src/OcSettings.h, src/SecretStoreWin.cpp and
+// src/FileLogger.cpp (tests/installer_scripts_test.py compares them).
+int forget()
+{
+    bool done = true;
+    DWORD count = 0;
+    PCREDENTIALW* entries = nullptr;
+    if (CredEnumerateW(L"OpenConnect-GUI-KillSwitch/vpn-password*", 0, &count, &entries)) {
+        for (DWORD i = 0; i < count; ++i)
+            done &= CredDeleteW(entries[i]->TargetName, entries[i]->Type, 0) != FALSE;
+        CredFree(entries);
+    } else if (GetLastError() != ERROR_NOT_FOUND) {
+        done = false;
+    }
+    const LSTATUS settings = RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\OpenConnect-GUI Team\\OpenConnect-GUI-KillSwitch");
+    done &= settings == ERROR_SUCCESS || settings == ERROR_FILE_NOT_FOUND;
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\OpenConnect-GUI Team"); // only if nothing else is in it
+    PWSTR local = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) {
+        // The list of files ends with two zeros.
+        std::wstring folder = std::wstring(local) + L"\\OpenConnect-GUI Team\\OpenConnect VPN + Kill Switch";
+        if (GetFileAttributesW(folder.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            folder.push_back(L'\0');
+            SHFILEOPSTRUCTW files{};
+            files.wFunc = FO_DELETE;
+            files.pFrom = folder.c_str();
+            files.fFlags = FOF_NO_UI;
+            done &= SHFileOperationW(&files) == 0;
+        }
+    }
+    CoTaskMemFree(local);
+    return done ? 0 : 1;
 }
 
 } // namespace
@@ -360,9 +435,16 @@ int startForDesktopUser(const std::wstring& program)
 int wmain(int argc, wchar_t** argv)
 {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-    const bool start = argc == 3 && lstrcmpW(argv[1], L"--start") == 0;
-    if (!start && argc != 2) {
-        std::printf("usage: close-interface.exe [--start] <path of the installed openconnect-gui.exe>\n");
+    if (argc == 2 && lstrcmpW(argv[1], L"--forget-user") == 0)
+        return forgetForDesktopUser();
+    if (argc == 2 && lstrcmpW(argv[1], L"--forget") == 0)
+        return forget();
+    const bool start = argc > 2 && lstrcmpW(argv[1], L"--start") == 0;
+    const bool quietly = start && argc == 4 && lstrcmpW(argv[3], L"--tray") == 0;
+    if (argc != (quietly ? 4 : start ? 3 : 2)) {
+        std::printf("usage: close-interface.exe <path of the installed openconnect-gui.exe>\n"
+                    "       close-interface.exe --start <path of the installed openconnect-gui.exe> [--tray]\n"
+                    "       close-interface.exe --forget-user | --forget\n");
         return 2;
     }
     const auto program = normalized(argv[start ? 2 : 1]);
@@ -370,5 +452,5 @@ int wmain(int argc, wchar_t** argv)
         std::printf("interface: only the openconnect-gui.exe next to this program can be named\n");
         return 2;
     }
-    return start ? startForDesktopUser(program) : closeInterfaces(program);
+    return start ? startForDesktopUser(program, quietly) : closeInterfaces(program);
 }

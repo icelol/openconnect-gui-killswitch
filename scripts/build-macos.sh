@@ -40,6 +40,7 @@ sh "$project_dir/scripts/build-openconnect.sh"
 PKG_CONFIG_LIBDIR="$project_dir/build/deps/openconnect/lib/pkgconfig:$OCGUI_DEPS_PREFIX/lib/pkgconfig"
 export PKG_CONFIG_LIBDIR
 unset PKG_CONFIG_PATH
+sh "$project_dir/scripts/build-strongswan.sh"
 
 cmake --fresh -S "$project_dir" -B "$build_dir" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET="$target_version" \
@@ -51,7 +52,7 @@ if ! grep -q '^#define OCGUI_HAVE_TLS12_API' "$build_dir/src/config.h" \
     printf '%s\n' 'Release requires the pinned OpenConnect compatibility API.' >&2; exit 1
 fi
 cmake --build "$build_dir" -j 6
-ctest --test-dir "$build_dir" --output-on-failure
+ctest --test-dir "$build_dir" -j 4 --output-on-failure
 mkdir -p "$dist_dir"
 mkdir -p "$dist_dir/.app-build.noindex"
 app="$dist_dir/.app-build.noindex/OpenConnect-GUI-KillSwitch.app"
@@ -61,6 +62,11 @@ if [ -d "$app" ]; then
 fi
 ditto --norsrc --noextattr --noqtn --noacl "$build_dir/bin/OpenConnect-GUI-KillSwitch.app" "$app"
 cp -X "$(brew --prefix ca-certificates)/share/ca-certificates/cacert.pem" "$app/Contents/Resources/ca-bundle.crt"
+# The program that speaks IKEv2 for the service, without the names of its
+# functions, and the module of OpenSSL a login with a password needs.
+/usr/bin/strip -x -o "$app/Contents/MacOS/ocgui-ikev2" "$build_dir/bin/ocgui-ikev2"
+mkdir -p "$app/Contents/Frameworks/ossl-modules"
+cp -X "$OCGUI_DEPS_PREFIX/lib/ossl-modules/legacy.dylib" "$app/Contents/Frameworks/ossl-modules/"
 mkdir -p "$app/Contents/Resources/licenses"
 cp -X "$project_dir/docs/third-party/pfctl-rs-MIT.txt" "$app/Contents/Resources/licenses/"
 cp -X "$project_dir/docs/third-party/openconnect-LGPL-2.1.txt" "$app/Contents/Resources/licenses/"
@@ -71,8 +77,12 @@ cp -X "$project_dir/patches/openconnect-9.21-session-options.patch" "$app/Conten
 cp -X "$project_dir/patches/openconnect-9.21-cancellable-handshake.patch" "$app/Contents/Resources/licenses/"
 cp -X "$project_dir/patches/openconnect-9.21-ucrt.patch" "$app/Contents/Resources/licenses/"
 cp -X "$project_dir/patches/vpnc-script-macos-gateway-route.patch" "$app/Contents/Resources/licenses/"
+cp -X "$project_dir/docs/third-party/strongswan-6.2.0-LICENSE.txt" "$app/Contents/Resources/licenses/"
+cp -X "$project_dir/docs/third-party/strongswan-6.2.0-COPYING.txt" "$app/Contents/Resources/licenses/"
+cp -X "$project_dir/patches/strongswan-6.2.0-rekey-widen.patch" "$app/Contents/Resources/licenses/"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $release_version" "$app/Contents/Info.plist"
-macdeployqt "$app" -no-codesign -verbose=1 -libpath="$OCGUI_DEPS_PREFIX/lib"
+macdeployqt "$app" -no-codesign -verbose=1 -libpath="$OCGUI_DEPS_PREFIX/lib" \
+    -executable="$app/Contents/MacOS/ocgui-ikev2" -executable="$app/Contents/Frameworks/ossl-modules/legacy.dylib"
 # Remove build-host search paths and provide the packaged dependency root.
 python3 "$project_dir/scripts/relocate-macos-bundle.py" "$app"
 python3 "$project_dir/scripts/package-macos-dependencies.py" "$app" "$OCGUI_DEPS_PREFIX"
@@ -87,7 +97,7 @@ OCGUI_DIST_DIR="$dist_dir" sh "$project_dir/scripts/build-macos-installer.sh" "$
 
 # make_image "" DIR: the normal disk image around the package found in DIR.
 # make_image "-<preset>" DIR: the same image around the package that carries
-# the list of servers of that preset.
+# the files of that preset.
 stage=
 preset_packages=
 trap 'if [ -n "$stage" ]; then rm -rf "$stage"; fi
@@ -102,7 +112,8 @@ make_image() {
     cp -X "$project_dir/UPSTREAM.md" "$stage/UPSTREAM.md"
     cp -X "$project_dir/AUTHORS" "$stage/AUTHORS"
     mkdir -p "$stage/docs"
-    for document in windows.md windows.ru.md windows-architecture.md macos-killswitch.md; do
+    for document in windows.md windows.ru.md windows-architecture.md macos-killswitch.md \
+        office-mode.md office.example.json; do
         cp -X "$project_dir/docs/$document" "$stage/docs/$document"
     done
     cp -X "$project_dir/docs/macos-killswitch.md" "$stage/ARCHITECTURE.md"
@@ -118,9 +129,9 @@ make_image() {
     printf '\nCreated: %s\n' "$image"
 }
 make_image "" "$dist_dir"
-# One more disk image for every presets/<name>/default-servers.json. A build
-# with a preset is one file, the disk image: its package is made in a folder of
-# its own and is kept only inside that image.
+# One more disk image for every presets/<name>/ with a default-servers.json, an
+# office.json or both. A build with a preset is one file, the disk image: its
+# package is made in a folder of its own and is kept only inside that image.
 for preset in $(python3 "$project_dir/scripts/preset-builds.py" list); do
     preset_packages=$(mktemp -d "$dist_dir/preset-stage.XXXXXX")
     OCGUI_DIST_DIR="$preset_packages" sh "$project_dir/scripts/build-macos-installer.sh" "$app" "$preset"
@@ -130,3 +141,4 @@ for preset in $(python3 "$project_dir/scripts/preset-builds.py" list); do
 done
 # -- packages and disk images: end --
 python3 "$project_dir/scripts/package-openconnect-source.py"
+python3 "$project_dir/scripts/package-strongswan-source.py"

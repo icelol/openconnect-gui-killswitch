@@ -16,7 +16,7 @@ public:
     //    QHash<int, QByteArray> roleNames() const override;
     int rowCount(const QModelIndex& parent = QModelIndex()) const override;
 
-    // Returns the index of the provided name or zero (default)
+    // The index of the name; an unknown one counts as "anyconnect", as the profile reads it.
     unsigned findIndex(const QString name);
 
     QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;

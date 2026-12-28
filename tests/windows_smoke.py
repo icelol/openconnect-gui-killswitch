@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """Destructive networking QA ONLY on a disposable Windows GitHub Actions runner.
 
-Never run this on an employee endpoint. An independent recovery watchdog is
+Never run this on a computer somebody uses. An independent recovery watchdog is
 started before ON. It uses the installed runtime's owned-provider recovery.
 """
+import contextlib
 import ctypes
 from ctypes import wintypes
 import json
 import http.client
 import os
 import pathlib
+import re
 import shutil
 import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
+import winreg
 
 assert os.name == 'nt' and os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_OS') == 'Windows', 'Disposable Windows runner required'
 assert ctypes.windll.shell32.IsUserAnAdmin(), 'Administrator runner required'
@@ -32,8 +36,8 @@ def run(*args, timeout=35):
 if '--watchdog' in sys.argv:
     marker = pathlib.Path(sys.argv[-1])
     # The marker is written as soon as the test has removed the block for good
-    # (or has failed); the updates and removals in between take a few minutes.
-    for _ in range(600):
+    # (or has failed); the updates and removals in between take some minutes.
+    for _ in range(1200):
         if marker.exists(): sys.exit(0)
         time.sleep(1)
     subprocess.run([str(runtime), '--recover-killswitch'], timeout=45)
@@ -72,12 +76,16 @@ def control_pipe_access():
     finally:
         kernel.CloseHandle(handle)
 
-def assert_control_pipe_is_closed_to_others(state):
+def assert_control_pipe_is_closed_to_others(state,everyone_here=True):
     # Before 1.3.2 the pipe gave Everyone full control (create instances, rewrite the list).
     assert state['service'].get('controlPipeRestricted') is True, 'Service did not restrict its control pipe: '+json.dumps(state['service'])
     access = control_pipe_access()
-    for everyone in (';;;WD)', ';;;AN)', ';;;AU)', ';;;BU)', ';;;IU)'):
+    for everyone in (';;;WD)', ';;;AN)', ';;;AU)', ';;;BU)', ';;;NU)'):
         assert everyone not in access, 'Control pipe is open to a broad group: '+access
+    # Whoever has signed in at the computer may read and write, no more; with one account that group is not there.
+    here = re.findall(r'\(A;;([^;]*);;;IU\)', access)
+    assert len(here)==(1 if everyone_here else 0), 'Control pipe and the choice who controls the service differ: '+access
+    assert not any(right in here[0] for right in ('GA','FA','WD','WO')) if here else True, 'Control pipe gives away its access list: '+access
     assert ';;;SY)' in access and ';;;BA)' in access, 'Control pipe lost the service or administrators: '+access
     return access
 
@@ -146,13 +154,79 @@ assert installer.is_file(),'Missing installer: '+installer.name
 preset_installers=sorted((root/'dist').glob('OpenConnect-GUI-KillSwitch-Setup-windows-x64-v'+version+'-*.exe'))
 # The installer and the uninstaller close a running interface with this program.
 closer=runtime.parent/'close-interface.exe'
-server_list=runtime.parent/'default-servers.json'
+# The settings of a company: only a preset or a file next to the installer brings them.
+company={name:runtime.parent/name for name in ('default-servers.json','office.json')}
+def installed():return {name:file.read_bytes() for name,file in company.items() if file.exists()}
 # Run the installed GUI with only its packaged runtime, not MSYS2's PATH.
 clean={**os.environ,'PATH':str(pathlib.Path(os.environ['SystemRoot'])/'System32')}
 
-def start_interface():
+user32 = ctypes.WinDLL('user32', use_last_error=True)
+EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL,wintypes.HWND,wintypes.LPARAM)
+user32.EnumWindows.argtypes = [EnumWindowsProc,wintypes.LPARAM]
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowTextW.argtypes = [wintypes.HWND,wintypes.LPWSTR,ctypes.c_int]
+user32.PostMessageW.argtypes = [wintypes.HWND,wintypes.UINT,wintypes.WPARAM,wintypes.LPARAM]
+kernel.OpenProcess.argtypes = [wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+kernel.OpenProcess.restype = wintypes.HANDLE
+kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+
+def native(path):
+    # UCRT Python may stringify paths with '/'; Windows itself answers with '\\'.
+    return str(path).replace('/','\\').lower()
+
+def open_windows():
+    """Main windows of the installed interface a person can see now: neither hidden nor minimised."""
+    found=[]
+    def look(window,_):
+        title=ctypes.create_unicode_buffer(256);user32.GetWindowTextW(window,title,256)
+        if not title.value or not user32.IsWindowVisible(window) or user32.IsIconic(window):return True
+        pid=wintypes.DWORD();user32.GetWindowThreadProcessId(window,ctypes.byref(pid))
+        process=kernel.OpenProcess(0x1000,False,pid.value) # PROCESS_QUERY_LIMITED_INFORMATION
+        if process:
+            path=ctypes.create_unicode_buffer(1024);size=wintypes.DWORD(1024)
+            if kernel.QueryFullProcessImageNameW(process,0,path,ctypes.byref(size)) and native(path.value)==native(runtime):
+                found.append((pid.value,window,title.value))
+            kernel.CloseHandle(process)
+        return True
+    assert user32.EnumWindows(EnumWindowsProc(look),0),ctypes.get_last_error()
+    return found
+
+def window_opens(process,seconds=15):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        if any(pid==process.pid for pid,_,_ in open_windows()):return True
+        time.sleep(.2)
+    return False
+
+def login_item():
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r'Software\Microsoft\Windows\CurrentVersion\Run',0,winreg.KEY_READ|winreg.KEY_WOW64_64KEY) as key:
+        try:return winreg.QueryValueEx(key,'OpenConnectKillSwitch')[0]
+        except FileNotFoundError:return None
+
+def switch_login_item_off():
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r'Software\Microsoft\Windows\CurrentVersion\Run',0,winreg.KEY_SET_VALUE|winreg.KEY_WOW64_64KEY) as key:
+        winreg.DeleteValue(key,'OpenConnectKillSwitch')
+
+def only_icon_at_sign_in(value):
+    """The application setting, as the interface stores it; None: as if never touched."""
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER,r'Software\OpenConnect-GUI Team\OpenConnect-GUI-KillSwitch\Settings') as key:
+        if value is not None:return winreg.SetValueEx(key,'iconOnlyAtSignIn',0,winreg.REG_SZ,'true' if value else 'false')
+        try:winreg.DeleteValue(key,'iconOnlyAtSignIn')
+        except FileNotFoundError:pass
+
+def forget_registration():
+    """What is left when a first installation stops half-way: the program, but no entry of it."""
+    if login_item():switch_login_item_off()
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r'Software\Microsoft\Windows\CurrentVersion\Uninstall',0,winreg.KEY_ALL_ACCESS|winreg.KEY_WOW64_64KEY) as key:
+        winreg.DeleteKey(key,'OpenConnectKillSwitch')
+
+desktop_shortcut=pathlib.Path(os.environ['PUBLIC'])/'Desktop/OpenConnect.lnk'
+
+def start_interface(*arguments):
     """Starts the installed interface and waits until the installer can ask it to leave."""
-    process=subprocess.Popen([str(runtime)],env=clean)
+    process=subprocess.Popen([str(runtime),*arguments],env=clean)
     deadline=time.monotonic()+30
     while True:
         assert process.poll() is None,'Installed GUI exited at startup'
@@ -176,8 +250,164 @@ def uninstall(timeout=120):
     assert removed.returncode==0,'Uninstaller failed ('+str(removed.returncode)+'): '+removed.stderr[-2000:]
     assert not data.exists(),'Uninstall left service data'
     assert not runtime.parent.exists(),'Uninstall left installed runtime files'
+    assert not desktop_shortcut.exists() and login_item() is None,'Uninstall left its shortcut or login item'
     service=subprocess.run(['sc.exe','query','OpenConnectKillSwitch'],capture_output=True,text=True,errors='replace',timeout=10)
     assert service.returncode==1060,'Uninstall left its Windows service: '+service.stdout
+
+def powershell(command,timeout=60):
+    return run('powershell.exe','-NoProfile','-NonInteractive','-Command',"$ErrorActionPreference='Stop';"+command,timeout=timeout)
+
+def as_system(program,argument):
+    """The way of a system that manages computers: a task of the system account. Returns the exit code."""
+    name='OpenConnect-CI-System-Task-78196d3a'
+    # 267009: it runs; 267011: it has not run yet.
+    return int(powershell(
+        "Register-ScheduledTask "+name+" -Action (New-ScheduledTaskAction -Execute '"+str(program).replace('/','\\')+"' -Argument '"+argument+"')"
+        " -User SYSTEM -RunLevel Highest -Force | Out-Null;Start-ScheduledTask "+name+";"
+        "do{Start-Sleep -Milliseconds 300;$r=(Get-ScheduledTaskInfo "+name+").LastTaskResult}while($r -in 267009,267011);"
+        "Unregister-ScheduledTask "+name+" -Confirm:$false;$r",timeout=150))
+
+def as_another_person(program,argument):
+    """The exit code for a person without administrator rights who signs in here. The account lives as long as the question."""
+    name='ocgui-ci-78196d3a'
+    return int(powershell(
+        "$s=ConvertTo-SecureString ('Aa1!'+[guid]::NewGuid()) -AsPlainText -Force;"
+        "New-LocalUser "+name+" -Password $s | Out-Null;"
+        "try{Add-LocalGroupMember -SID S-1-5-32-545 -Member "+name+";"
+        "$c=New-Object System.Management.Automation.PSCredential(($env:COMPUTERNAME+'\\"+name+"'),$s);"
+        "$p=Start-Process -FilePath '"+native(program)+"' -ArgumentList '"+argument+"' -Credential $c -WorkingDirectory $env:SystemRoot -WindowStyle Hidden -PassThru;"
+        "$null=$p.Handle;if(-not $p.WaitForExit(60000)){throw 'It does not end'};$p.ExitCode}"
+        "finally{Remove-LocalUser "+name+"}",timeout=150))
+
+def update_over_files_in_use(installer,runtime,run):
+    """The old program must not outlive an update because its file was in use for a moment."""
+    def held():
+        """Nobody can write the program while this handle is open; it can still be started."""
+        handle=kernel.CreateFileW(str(runtime).replace('/','\\'),0x80000000,1,None,3,0,None)
+        assert handle!=ctypes.c_void_p(-1).value,'The program cannot be held: '+str(ctypes.get_last_error())
+        return lambda:kernel.CloseHandle(handle)
+    packaged=runtime.read_bytes()
+    run(runtime,'--stop-service')
+    with open(runtime,'ab') as program:program.write(b'an older one')
+    run(runtime,'--install-service');run(runtime,'--service-ready')
+    threading.Timer(8,held()).start();began=time.monotonic()
+    run(installer,'/S',timeout=150);run(runtime,'--service-ready')
+    assert runtime.read_bytes()==packaged,'An update left the old program in place and reported success'
+    assert time.monotonic()-began>7,'The program was not held, so nothing is proved'
+    # In use for good: an error, and the service is there as before.
+    let_go=held()
+    try:result=subprocess.run([str(installer),'/S'],timeout=150)
+    finally:let_go()
+    assert result.returncode,'An update that could not replace the program reported success'
+    run(runtime,'--service-ready')
+
+class OfficeHost:
+    """The runner as the scenario of tests/office_scenario.py needs it."""
+    def __init__(self):
+        self.connect()
+        # Rules of the Windows firewall stand in for silent servers below.
+        powershell('Set-NetFirewallProfile -All -Enabled True')
+        # The connection that leads out, its router and its own address.
+        self.index,self.router,self.address=powershell(
+            "$r=Get-NetRoute -DestinationPrefix 0.0.0.0/0 -AddressFamily IPv4 | Sort-Object {$_.RouteMetric+$_.InterfaceMetric} | Select-Object -First 1;"
+            "$a=Get-NetIPAddress -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 | Select-Object -First 1;"
+            "\"$($r.InterfaceIndex) $($r.NextHop) $($a.IPAddress)\"").split()
+    def connect(self):
+        # The service hangs up on whoever says nothing in the first seconds.
+        self.pipe=Pipe();self.pipe.request('status')
+    def request(self,method,params=None,error=False):return self.pipe.request(method,params,error)
+    def close(self):
+        if self.pipe:self.pipe.close();self.pipe=None
+    def stop(self):
+        self.close();run(runtime,'--stop-service')
+    def start(self):
+        run(runtime,'--install-service');run(runtime,'--service-ready');self.connect()
+    def recover(self):
+        self.close();run(runtime,'--recover-killswitch',timeout=45);run(runtime,'--service-ready');self.connect()
+    def update(self):
+        self.close();run(installer,'/S',timeout=150);run(runtime,'--service-ready');self.connect()
+    def forget(self):
+        for name in ('office-state.json','office-journal.jsonl','office-journal.1.jsonl','office-suspended'):(data/name).unlink(missing_ok=True)
+    def written(self,text):
+        file=root/'build/office-check.json';file.write_text(text);return file
+    def install(self,text):print(run(runtime,'--office-policy-install',self.written(text)).strip())
+    def remove(self):(runtime.parent/'office.json').unlink(missing_ok=True)
+    def tool(self,text):
+        result=subprocess.run([str(runtime),'--office-check',str(self.written(text))],capture_output=True,text=True,errors='replace',timeout=60)
+        return result.stdout+result.stderr
+    def reaches(self):return external() or external('8.8.8.8')
+    def udp(self):return udp_dns()
+    def fragments(self):
+        answer=subprocess.run(['ping.exe','-n','2','-w','1500','-l','4000',self.router],capture_output=True,text=True,errors='replace',timeout=20)
+        return answer.returncode==0 and answer.stdout.count('TTL=')==2
+    def opened(self):return self.pipe.request('diagnostics')['officeFilterCount']
+    @contextlib.contextmanager
+    def vpn(self,everything):
+        # An address of its own, new for every session: at the end of one the
+        # network script removes every route to it, that of Windows as well.
+        import mock_anyconnect
+        address='198.51.100.10'
+        powershell("New-NetIPAddress -InterfaceIndex 1 -IPAddress "+address+" -PrefixLength 32 -PolicyStore ActiveStore | Out-Null;"
+            "while((Get-NetIPAddress -IPAddress "+address+").AddressState -ne 'Preferred'){Start-Sleep -Milliseconds 50};"
+            # Every VPN server gets a route through the router of the network.
+            # This one is on this computer, and its own way has to stay the best.
+            "Set-NetIPInterface -InterfaceIndex 1 -AddressFamily IPv4 -InterfaceMetric 1;"
+            "Set-NetRoute -InterfaceIndex 1 -DestinationPrefix "+address+"/32 -RouteMetric 0")
+        try:
+            server=mock_anyconnect.MockAnyConnect(root/'build/windows-office-fixture',runtime,address,everything=everything)
+            server.ways=[]
+            try:
+                with self.ways_of(server):
+                    mock_anyconnect.sign_in(self.pipe,server)
+                    yield server
+                    mock_anyconnect.sign_out(self.pipe)
+            except BaseException:
+                print('VPN server:',json.dumps(server.diagnostics()),server.ways);raise
+            finally:server.close()
+        finally:powershell("Remove-NetIPAddress -IPAddress "+address+" -Confirm:$false")
+    @contextlib.contextmanager
+    def ways_of(self,server):
+        """Writes down the routers through which the VPN server is to be reached."""
+        over=threading.Event()
+        def look():
+            while not over.wait(.1):
+                table=subprocess.run(['route.exe','print','-4',server.host],capture_output=True,text=True,errors='replace',timeout=10).stdout
+                for router in re.findall(r'^ *'+re.escape(server.host)+r' +255\.255\.255\.255 +(\d+\.\d+\.\d+\.\d+) ',table,re.M):
+                    if router not in server.ways:server.ways.append(router)
+        looker=threading.Thread(target=look);looker.start()
+        try:yield
+        finally:over.set();looker.join()
+    def through_vpn(self,seconds):
+        import mock_anyconnect
+        return mock_anyconnect.through_vpn(seconds)
+    @contextlib.contextmanager
+    def phone(self):
+        # Any other adapter that is up (the runner has one for its containers)
+        # gets a router: from then on it is a second way out.
+        name,index,address=powershell(
+            "$a=Get-NetIPAddress -AddressFamily IPv4 | Where-Object {$_.InterfaceIndex -ne "+self.index+" -and $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*'} | Select-Object -First 1;"
+            "\"$($a.InterfaceAlias)|$($a.InterfaceIndex)|$($a.IPAddress)\"").strip().split('|')
+        other=address.rsplit('.',1)[0]+('.253' if not address.endswith('.253') else '.252')
+        route="-InterfaceIndex "+index+" -DestinationPrefix 0.0.0.0/0 -NextHop "+other
+        powershell("New-NetRoute "+route+" -RouteMetric 9000 -PolicyStore ActiveStore | Out-Null")
+        try:yield name
+        finally:powershell("Remove-NetRoute "+route+" -Confirm:$false")
+    @contextlib.contextmanager
+    def elsewhere(self):
+        # The same router under another address, and nobody hears the servers
+        # of the "office"; the rest of the internet can be reached.
+        other=self.address.rsplit('.',1)[0]+('.253' if not self.address.endswith('.253') else '.252')
+        new="New-NetRoute -InterfaceIndex "+self.index+" -DestinationPrefix 0.0.0.0/0 -PolicyStore ActiveStore -NextHop "
+        old="Remove-NetRoute -InterfaceIndex "+self.index+" -DestinationPrefix 0.0.0.0/0 -Confirm:$false -NextHop "
+        neighbour="-InterfaceIndex "+self.index+" -IPAddress "+other
+        powershell("New-NetFirewallRule -Name '"+silence+"' -DisplayName 'CI: silent check servers' -Direction Outbound -Action Block -Protocol TCP -RemoteAddress 1.1.1.1,1.0.0.1 | Out-Null;"
+            "$mac=(Get-NetNeighbor -InterfaceIndex "+self.index+" -IPAddress "+self.router+").LinkLayerAddress;"
+            "Remove-NetNeighbor "+neighbour+" -Confirm:$false -ErrorAction SilentlyContinue;"
+            "New-NetNeighbor "+neighbour+" -LinkLayerAddress $mac -State Permanent -PolicyStore ActiveStore | Out-Null;"
+            +old+self.router+";"+new+other+" | Out-Null")
+        try:yield other
+        finally:
+            powershell(old+other+";"+new+self.router+" | Out-Null;Remove-NetNeighbor "+neighbour+" -Confirm:$false;Remove-NetFirewallRule -Name '"+silence+"'")
 
 report={'platform':sys.getwindowsversion().build,'version':version,
         'commit':os.environ['GITHUB_SHA'],
@@ -186,15 +416,34 @@ marker=root/'dist/windows-watchdog-finished'
 marker.unlink(missing_ok=True)
 watchdog=None;pipe=None;existing=None;fixture=None;gui=None
 foreign='OpenConnect-CI-Unrelated-Policy-78196d3a'
+silence='OpenConnect-CI-Silent-Check-Servers-78196d3a'
 try:
     run(installer,'/S',timeout=90)
     run(runtime,'--service-ready') # Production client verifies SCM identity, not just a pipe name.
     pipe=Pipe();state=pipe.settled(False)
     assert state['service']['version']==report['version']
     report['control_pipe_access']=assert_control_pipe_is_closed_to_others(state)
+    assert as_system(runtime,'--service-ready')==0,'The service does not answer the system account, so no management system can install or update'
+    report['service_answers_the_system_account']='yes'
+    # Every person at the computer controls the service, until an administrator
+    # goes back to one account; an update keeps that.
+    session=wintypes.DWORD();assert kernel.ProcessIdToSessionId(os.getpid(),ctypes.byref(session))
+    admitted=as_another_person(runtime,'--service-ready')==0
+    # In the session of the services nobody is a person at the computer.
+    assert admitted==(session.value!=0),'Another person in session '+str(session.value)+': '+('admitted' if admitted else 'refused')
+    pipe.close();pipe=None
+    print(run(runtime,'--service-users','installer').strip());run(runtime,'--service-ready')
+    assert as_another_person(runtime,'--service-ready')!=0,'Another person controls a service that belongs to one account'
+    run(installer,'/S',timeout=150);run(runtime,'--service-ready')
+    assert 'Only the account' in run(runtime,'--service-users'),'An update forgot who controls the service'
+    pipe=Pipe();assert_control_pipe_is_closed_to_others(pipe.settled(False),everyone_here=False);pipe.close();pipe=None
+    print(run(runtime,'--service-users','everyone').strip());run(runtime,'--service-ready')
+    pipe=Pipe();assert_control_pipe_is_closed_to_others(pipe.settled(False))
+    report['another_person_at_the_computer']='controls the service' if admitted else 'not tried: no session of a person'
+    report['one_account_by_the_administrator']='kept by an update'
     report['installation_and_authenticated_status']='passed'
-    assert not server_list.exists(),'The normal installer installed a list of servers'
-    report['normal_installer_carries_no_server_list']='passed'
+    assert not installed(),'The normal installer installed the settings of a company: '+', '.join(installed())
+    report['normal_installer_carries_no_settings_of_a_company']='passed'
     pipe.request('firewall',{'enabled':'yes'},error=True)
     pipe.request('connect',{'gateway':'https://vpn.example.net','script':'untrusted.cmd'},error=True)
     # Per-server OpenConnect settings are checked against a fixed table.
@@ -202,10 +451,26 @@ try:
     pipe.request('connect',{'gateway':'https://vpn.example.net','options':{'mtu':'1300'}},error=True)
     pipe.request('connect',{'gateway':'https://vpn.example.net','options':{'useragent':'x" & calc'}},error=True)
     report['invalid_ipc_requests']='rejected'
-    gui=subprocess.Popen([str(runtime)],env=clean)
+    # Opened by a person, the interface shows its window; started by the login
+    # item, it is an icon next to the clock until a person opens it.
+    assert native(login_item())=='"'+native(runtime)+'" --autostart',str(login_item())
+    assert desktop_shortcut.is_file(),'No shortcut on the desktop'
+    gui=start_interface()
+    assert window_opens(gui),'Opened by a person, the interface showed no window'
     time.sleep(3);assert gui.poll() is None,'Installed GUI exited at startup'
+    assert window_opens(gui,1),'The window did not stay open'
+    # Closed with its button it leaves the icon; opened again, it comes back.
+    for pid,window,_ in open_windows():user32.PostMessageW(window,0x0010,0,0) # WM_CLOSE
+    time.sleep(2);assert gui.poll() is None and not open_windows(),'Closing the window did not leave the icon alone: '+str(open_windows())
+    run(runtime);assert window_opens(gui),'A second start did not bring the closed window back'
     gui.terminate();gui.wait(10);gui=None
-    report['packaged_gui_startup']='passed'
+    gui=start_interface('--autostart')
+    time.sleep(3);assert gui.poll() is None and not open_windows(),'The login item opened a window: '+str(open_windows())
+    run(runtime,'--autostart');time.sleep(2)
+    assert not open_windows(),'A second login item opened a window'
+    run(runtime);assert window_opens(gui),'A start by a person did not open the window of the running interface'
+    gui.terminate();gui.wait(10);gui=None
+    report['packaged_gui_startup']='window when opened by a person; icon only at sign-in; a second start opens the window'
     run('powershell.exe','-NoProfile','-NonInteractive','-Command',
         "New-NetFirewallRule -Name '"+foreign+"' -DisplayName 'Unrelated CI rule' -Direction Outbound -Action Block -Protocol TCP -RemoteAddress 192.0.2.123 | Out-Null")
     assert external(), 'External baseline is unavailable'
@@ -296,6 +561,13 @@ try:
     assert not external(), 'Disconnect removed protection'
     pipe.request('firewall',{'enabled':False});pipe.settled(False)
     fixture.close();fixture=None
+    # The exceptions for an office, with the guard in a program of the test.
+    pipe.close();pipe=None
+    import windows_office_guard
+    office=windows_office_guard.Scenario(root,runtime,data,run,external,udp_dns,report)
+    try:office.run_all()
+    finally:office.close()
+    pipe=Pipe();pipe.settled(False)
     # A fresh ON without a profile must also work.
     pipe.request('firewall',{'enabled':True,'gateway':''});pipe.settled(True)
     assert not external()
@@ -326,7 +598,11 @@ try:
     # An open GUI locks its EXE/DLLs. The installer closes it itself and goes
     # on: the interface leaves on request (exit code 0, not ended by force), no
     # question is asked, and the block and the saved ON stay as they were.
-    gui=start_interface()
+    # This user wants the window at sign-in, too; a silent update still leaves
+    # it closed.
+    only_icon_at_sign_in(False)
+    gui=start_interface('--autostart')
+    assert window_opens(gui),'The login item opened no window although the setting asks for one'
     pipe.close();pipe=None
     run(installer,'/S',timeout=150)
     assert gui.wait(10)==0,'The update ended the interface by force instead of asking it: '+str(gui.returncode)
@@ -339,16 +615,36 @@ try:
     # interface (closed it, opened it again) is recorded only there.
     if (runtime.parent/'installer.log').exists():shutil.copy2(runtime.parent/'installer.log',root/'dist/windows-installer.log')
     # Where the runner has a desktop shell the installer opens the interface
-    # again; close whatever it opened before the next steps.
+    # again, after a silent update without a window; close whatever it opened
+    # before the next steps.
+    time.sleep(3);assert not open_windows(),'A silent update opened a window: '+str(open_windows())
     reopened=subprocess.run([str(closer),str(runtime)],capture_output=True,text=True,errors='replace',timeout=60)
     assert reopened.returncode in (0,10,11),str(reopened.returncode)+' '+reopened.stdout
-    report['interface_reopened_after_upgrade']='yes' if reopened.returncode else 'no (see windows-installer.log)'
+    report['interface_reopened_after_upgrade']='yes, as the icon alone' if reopened.returncode else 'no (see windows-installer.log)'
+    only_icon_at_sign_in(None)
     assert pipe.settled(True) and not external()
     # Execute the actual installer again with ON, retaining blocking and intent.
+    # What somebody switched off or deleted since does not come back with it.
+    assert login_item() and desktop_shortcut.is_file(),'The update lost the login item or the desktop shortcut'
+    switch_login_item_off();desktop_shortcut.unlink()
     pipe.close();pipe=None
     run(installer,'/S',timeout=90)
     pipe=Pipe();pipe.settled(True);assert not external()
     report['installer_upgrade_preserves_on']='passed'
+    assert login_item() is None and not desktop_shortcut.exists(),'The update brought back what was switched off'
+    report['update_keeps_login_item_and_desktop_shortcut_choices']='passed'
+    pipe.close();pipe=None
+    update_over_files_in_use(installer,runtime,run)
+    report['update_waits_for_files_in_use']='passed'
+    pipe=Pipe();pipe.settled(True);assert not external()
+    # A first installation that stopped half-way and is run again is not an
+    # update: nobody has switched anything off yet.
+    forget_registration()
+    pipe.close();pipe=None
+    run(installer,'/S',timeout=90)
+    pipe=Pipe();pipe.settled(True);assert not external()
+    assert login_item() and desktop_shortcut.is_file(),'A repeated first installation left out the login item or the shortcut'
+    report['repeated_first_installation_is_complete']='passed'
     pipe.close();pipe=None
     run(runtime,'--recover-killswitch',timeout=45)
     run(runtime,'--service-ready')
@@ -358,6 +654,12 @@ try:
     assert not external()
     pipe.request('firewall',{'enabled':False});pipe.settled(False)
     assert external();report['explicit_off_restores_network']='passed'
+    pipe.close();pipe=None
+    from office_scenario import Scenario
+    host=OfficeHost()
+    try:Scenario(host,report).run()
+    finally:host.close()
+    pipe=Pipe();pipe.settled(False)
     pipe.request('firewall',{'enabled':True,'gateway':''});pipe.settled(True)
     assert not external()
     pipe.close();pipe=None
@@ -376,24 +678,52 @@ try:
     report['unrelated_firewall_rule']='retained'
     report['uninstall_and_recovery']='passed'
     marker.write_text('network restored')
-    # An installer built with a preset installs the list of servers it carries;
-    # a list placed next to the installer is used instead of it.
+    # office.json next to the normal installer: the program itself puts it in
+    # place and the service believes it. A refused one is a line in the log and
+    # no failed installation, and an update without one leaves the old one alone.
+    def with_files(source,files):
+        """The installer in a directory of its own, with these files next to it."""
+        beside=root/'build/installer-check'
+        shutil.rmtree(beside,ignore_errors=True);beside.mkdir(parents=True)
+        shutil.copy2(source,beside/source.name)
+        for name,contents in files.items():(beside/name).write_bytes(contents)
+        return beside/source.name
+    def office(number):return b'{"schema":1,"version":%d,"servers":["192.0.2.5:8443"],"keys":["%s"]}'%(number,b'0'*64)
+    run(with_files(installer,{'office.json':b'{"schema":1}'}),'/S',timeout=150)
+    run(runtime,'--service-ready')
+    assert not installed() and 'office.json was not installed.' in (runtime.parent/'installer.log').read_text(errors='replace'),'A wrong office.json was not refused with a reason'
+    for source in (with_files(installer,{'office.json':office(2)}),installer):
+        run(source,'/S',timeout=150);run(runtime,'--service-ready')
+        assert installed()=={'office.json':office(2)},'office.json next to the installer was not installed, or an update lost it'
+        pipe=Pipe();known=pipe.request('status').get('office',{});pipe.close();pipe=None
+        assert known.get('policyVersion')==2 and not known.get('policyError'),'The service does not use the installed office.json: '+json.dumps(known)
+    uninstall()
+    report['office_policy_next_to_the_installer']='installed and read by the service; kept by an update; a wrong one refused; removed with the program'
+    # An installer built with a preset installs what it carries: a list of
+    # servers, an office.json or both. A file next to the installer wins.
+    other={'default-servers.json':b'{"servers":[{"name":"Beside","gateway":"vpn.example.net"}]}','office.json':office(1000000000)}
     for preset_installer in preset_installers:
         preset=preset_installer.stem.rsplit('-v'+version+'-',1)[1]
-        carried=(root/'presets'/preset/'default-servers.json').read_bytes()
+        carried={name:(root/'presets'/preset/name).read_bytes() for name in company if (root/'presets'/preset/name).exists()}
         run(preset_installer,'/S',timeout=150)
         run(runtime,'--service-ready')
-        assert server_list.read_bytes()==carried,'The preset installer did not install its list of servers'
-        beside=root/'build/preset-check'
-        shutil.rmtree(beside,ignore_errors=True);beside.mkdir(parents=True)
-        shutil.copy2(preset_installer,beside/preset_installer.name)
-        other=b'{"servers":[{"name":"Beside","gateway":"vpn.example.net"}]}'
-        (beside/'default-servers.json').write_bytes(other)
-        run(beside/preset_installer.name,'/S',timeout=150)
-        assert server_list.read_bytes()==other,'A list next to the installer did not win over the carried one'
+        assert carried and installed()==carried,'The preset installer did not install what it carries'
+        if 'office.json' not in carried:
+            # There is room for one. It is written into the finished installer,
+            # as an administrator does it, and then nothing lies next to that.
+            source,filled=root/'build/office-for-the-room.json',root/'build'/preset_installer.name
+            source.write_bytes(office(5)+b'\n')
+            print(run(sys.executable,root/'scripts/preset-builds.py','fill-office',preset_installer,source,filled).strip())
+            run(with_files(filled,{}),'/S',timeout=150);run(runtime,'--service-ready')
+            assert installed()=={**carried,'office.json':office(5)+b'\n'},'The office.json written into the installer was not installed: '+(runtime.parent/'installer.log').read_text(errors='replace')[-1500:]
+            pipe=Pipe();known=pipe.request('status').get('office',{});pipe.close();pipe=None
+            assert known.get('policyVersion')==5 and not known.get('policyError'),'The service does not use it: '+json.dumps(known)
+            report['office_policy_written_into_a_finished_installer']='passed'
+        run(with_files(preset_installer,other),'/S',timeout=150)
+        assert installed()==other,'The files next to the installer did not win over the carried ones'
         uninstall()
         assert external(),'Removing the preset installation did not leave network available'
-        report.setdefault('preset_installers',{})[preset]='carried list installed; a list next to the installer wins'
+        report.setdefault('preset_installers',{})[preset]='carried files installed; files next to the installer win'
     report['complete']=True
     marker.write_text('complete')
 except BaseException:
@@ -426,6 +756,6 @@ finally:
     marker.write_text('finished')
     if watchdog:watchdog.wait(5)
     subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',
-        "Remove-NetFirewallRule -Name '"+foreign+"' -ErrorAction SilentlyContinue"],capture_output=True,timeout=15)
+        "Remove-NetFirewallRule -Name '"+foreign+"','"+silence+"' -ErrorAction SilentlyContinue"],capture_output=True,timeout=15)
     (root/'dist/windows-verification.json').write_text(json.dumps(report,indent=2)+'\n')
 print(json.dumps(report,indent=2))
