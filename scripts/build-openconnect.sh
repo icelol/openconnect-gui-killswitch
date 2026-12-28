@@ -42,8 +42,19 @@ if [ -n "${OCGUI_DEPS_PREFIX:-}" ]; then
     unset PKG_CONFIG_PATH
 fi
 if [ ! -f "$archive" ]; then
-    curl --fail --location --retry 3 --connect-timeout 10 --max-time 240 \
-        'https://www.infradead.org/openconnect/download/openconnect-9.21.tar.gz' -o "$archive"
+    # The same file from three places: the first does not always answer. What
+    # counts is the pinned SHA-256 below, not where it comes from.
+    for address in 'https://www.infradead.org/openconnect/download/openconnect-9.21.tar.gz' \
+        'https://deb.debian.org/debian/pool/main/o/openconnect/openconnect_9.21.orig.tar.gz' \
+        'https://distfiles.macports.org/openconnect/openconnect-9.21.tar.gz'; do
+        # Not the exit code: the curl of macOS reports success after --retry in vain.
+        rm -f "$archive.part"
+        curl --fail --location --retry 2 --connect-timeout 10 --max-time 240 "$address" -o "$archive.part" || :
+        if [ -f "$archive.part" ] && [ "$(shasum -a 256 "$archive.part" | cut -d ' ' -f 1)" = "$expected" ]; then
+            mv "$archive.part" "$archive"; break
+        fi
+    done
+    [ -f "$archive" ] || { printf '%s\n' 'OpenConnect source could not be downloaded.' >&2; exit 1; }
 fi
 actual=$(shasum -a 256 "$archive" | cut -d ' ' -f 1)
 if [ "$actual" != "$expected" ]; then

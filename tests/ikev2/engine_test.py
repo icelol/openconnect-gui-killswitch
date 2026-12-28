@@ -624,6 +624,9 @@ def the_log_stays_small_while_nobody_answers():
     answer = text.find("received packet: ", first)
     assert first < answer < said.start(), text[-3000:]
     counted = text[text.index("\n", first) + 1:text.rindex("\n", first, answer)].splitlines()
+    # A gateway that wakes up may answer two of the waiting packets at once; the second answer meets the first.
+    if counted[-1] == "[MGR] ignoring request with ID 0, already processing":
+        counted.pop()
     numbers = [re.fullmatch(r"\[IKE\] still not connected: attempt (\d+) is over, nobody answered; the next one begins", line) for line in counted]
     assert all(numbers) and len(numbers) >= 4, counted
     numbers = [int(number[1]) for number in numbers]
