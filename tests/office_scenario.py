@@ -23,6 +23,9 @@ in at the desk.
   opened()                        how many rules of the firewall let an office through
   phone(), elsewhere()            context managers; they give the name of the
                                   connection and the address of the router
+  changeable                      the router makes up its hardware address, as a phone
+                                  does: such an office is open only while the service
+                                  runs and hears from it, and it is not remembered
   vpn(everything), through_vpn()  a session with a VPN server of the test, a context
                                   manager ("ways": the routes to it that were
                                   made); does an answer come back through it?
@@ -42,6 +45,8 @@ WRONG = 'sha256/' + 'A' * 43 + '='
 class Scenario:
     def __init__(self, host, report):
         self.host, self.report, self.version, self.keys = host, report, 0, []
+        self.changeable = getattr(host, 'changeable', False)
+        report['office_behind_a_router_with_a_made_up_address'] = self.changeable
 
     def policy(self, keys=None, record=RECORD, **more):
         """With "keys" the servers are asked for those and not for the record."""
@@ -137,12 +142,14 @@ class Scenario:
         if udp: assert self.host.udp(), 'UDP does not work in the office'
         if fragments: assert self.host.fragments(), 'Large datagrams do not work in the office'
         self.report['large_datagrams_in_the_office'] = 'passed' if fragments else 'baseline unavailable on hosted runner'
-        # Nothing of this depends on the service.
+        # Nothing of this depends on the service, unless the router may be a phone.
         self.host.stop()
-        self.open('The office is closed without the service')
+        if self.changeable: self.closed('A network that may change unseen is open without the service')
+        else: self.open('The office is closed without the service')
         self.host.start()
-        self.open('The office was closed by the start of the service')
+        if not self.changeable: self.open('The office was closed by the start of the service')
         self.place('office', True)
+        self.open('The office is closed after the start of the service')
         # A phone beside the office connection: only the phone stays closed.
         with self.host.phone() as phone:
             state = self.until('The second connection', lambda state: phone in state['office']['closedLinks'])
@@ -159,7 +166,7 @@ class Scenario:
             self.host.start()
             self.closed('The start of the service opened another network')
         # The way back: known from this morning, open before any server answers.
-        self.place('office', True, 5)
+        self.place('office', True, 30 if self.changeable else 5)
         self.open('Back in the office it stays closed')
 
     # The VPN works in both networks and through the change to another one, and
@@ -216,8 +223,9 @@ class Scenario:
             self.closed('Method watch: another network is open')
         self.place('office', False)
         self.host.stop(); self.host.start()
-        self.open('Method watch: the start of the service closed the office')
+        if not self.changeable: self.open('Method watch: the start of the service closed the office')
         self.place('office', False)
+        self.open('Method watch: the office is closed after the start of the service')
         self.choose(method='exception')
         self.place('office', True)
         self.open('Changing the method closed the office')
@@ -306,7 +314,7 @@ class Scenario:
         self.choose(mode='outside')
         self.place('office', True)
         gap = self.report['office_away_during_an_update_s'] = self.longest_gap(self.host.update)
-        assert gap < 6, 'The office was closed for %s s during the update' % gap
+        assert gap < (30 if self.changeable else 6), 'The office was closed for %s s during the update' % gap
         self.place('office', True)
         with self.host.elsewhere():
             self.place('outside', True, 30)

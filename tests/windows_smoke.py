@@ -316,6 +316,21 @@ class OfficeHost:
             "$r=Get-NetRoute -DestinationPrefix 0.0.0.0/0 -AddressFamily IPv4 | Sort-Object {$_.RouteMetric+$_.InterfaceMetric} | Select-Object -First 1;"
             "$a=Get-NetIPAddress -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 | Select-Object -First 1;"
             "\"$($r.InterfaceIndex) $($r.NextHop) $($a.IPAddress)\"").split()
+        # The router of a virtual network makes up its hardware address, as a phone
+        # does that shares its connection, and behind such a one the office is held
+        # on a short leash. Whether that address matters to the network of the
+        # runner shows by trying: with one of a factory it is an ordinary office.
+        hardware=powershell("(Get-NetNeighbor -InterfaceIndex "+self.index+" -IPAddress "+self.router+").LinkLayerAddress").strip()
+        self.changeable=bool(int(hardware[:2],16)&2)
+        if self.changeable:
+            router="-InterfaceIndex "+self.index+" -IPAddress "+self.router
+            powershell("Remove-NetNeighbor "+router+" -Confirm:$false;New-NetNeighbor "+router+" -LinkLayerAddress 00-00-5E-00-53-01 -State Permanent -PolicyStore ActiveStore | Out-Null")
+            time.sleep(1);self.changeable=not(external() and external('1.0.0.1') and external('8.8.8.8'))
+            if self.changeable:
+                powershell("Remove-NetNeighbor "+router+" -Confirm:$false");time.sleep(1)
+                assert external(),'The network of the runner did not come back'
+        print('office scenario: the router of the runner has the hardware address',hardware,
+              'and is taken for a phone' if self.changeable else 'and is an ordinary one here',flush=True)
     def connect(self):
         # The service hangs up on whoever says nothing in the first seconds.
         self.pipe=Pipe();self.pipe.request('status')
